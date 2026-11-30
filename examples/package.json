@@ -82,7 +82,7 @@
     "langchain": "workspace:*",
     "lorem-ipsum": "^2.0.8",
     "lunary": "^0.8.8",
-    "mariadb": "^3.5.2",
+    "mariadb": "^3.5.4",
     "mem0ai": "^2.4.5",
     "mongodb": "^7.1.1",
     "pg": "^8.20.0",
