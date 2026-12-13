@@ -162,7 +162,7 @@
     "cheerio": "1.2.0",
     "chromadb": "^1.5.3",
     "cohere-ai": "^7.14.0",
-    "convex": "^1.32.0",
+    "convex": "^1.48.0",
     "date-fns": "^4.1.0",
     "dotenv": "^17.4.0",
     "dpdm": "^3.14.0",
