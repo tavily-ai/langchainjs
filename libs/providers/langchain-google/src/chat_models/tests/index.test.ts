@@ -17,6 +17,7 @@ import { BaseCallbackHandler } from "@langchain/core/callbacks/base";
 import { ChatGoogle, ChatGoogleParams } from "../index.js";
 import { ChatGoogle as ChatGoogleNode } from "../node.js";
 import { AIMessage, AIMessageChunk } from "@langchain/core/messages";
+import type { LLMResult } from "@langchain/core/outputs";
 import { OutputParserException } from "@langchain/core/output_parsers";
 import { ChatPromptTemplate } from "@langchain/core/prompts";
 import type { Runnable } from "@langchain/core/runnables";
@@ -208,11 +209,14 @@ class MockErrorApiClient extends ApiClient {
 
   response: Response;
 
+  calls = 0;
+
   constructor(private options: MockErrorApiClientOptions) {
     super();
   }
 
   async fetch(request: Request): Promise<Response> {
+    this.calls += 1;
     this.request = request;
     this.response = new Response(this.options.bodyText, {
       status: this.options.status,
@@ -315,6 +319,61 @@ describe("Google Mock", () => {
     );
   });
 
+  test.each(["eu", "us"])(
+    "uses the Vertex %s multi-region endpoint",
+    async (location) => {
+      const apiClient = new MockApiClient({
+        fileName: "gemini-chat-001.json",
+      });
+      const llm = new ChatGoogle({
+        model: "gemini-2.5-flash",
+        platformType: "gcp",
+        location,
+        apiClient,
+      });
+
+      await llm.invoke("What is 1+1?");
+
+      expect(apiClient.request.url).toBe(
+        `https://aiplatform.${location}.rep.googleapis.com/v1beta1/projects/unknown-project-id/locations/${location}/publishers/google/models/gemini-2.5-flash:generateContent`
+      );
+    }
+  );
+
+  test("handleLLMEnd exposes camelCase tokenUsage for invoke", async () => {
+    let callbackResult: LLMResult | undefined;
+
+    const llm = new ChatGoogle({
+      model: "gemini-3-pro-preview",
+      apiClient: new MockApiClient({
+        fileName: "gemini-chat-001.json",
+      }),
+      callbacks: [
+        {
+          async handleLLMEnd(output: LLMResult) {
+            callbackResult = output;
+          },
+        },
+      ],
+    });
+
+    const result = await llm.invoke("What is 1+1?");
+
+    expect(callbackResult?.llmOutput?.tokenUsage).toEqual({
+      promptTokens: 9,
+      completionTokens: 36,
+      totalTokens: 45,
+    });
+    expect(callbackResult?.llmOutput?.usageMetadata).toMatchObject({
+      input_tokens: 9,
+      output_tokens: 36,
+      total_tokens: 45,
+    });
+    expect(result.response_metadata.tokenUsage).toEqual(
+      callbackResult?.llmOutput?.tokenUsage
+    );
+  });
+
   test("mediaResolution uses scalar generation config value from constructor fields", async () => {
     const params: ChatGoogleParams = {
       model: "gemini-3-pro-preview",
@@ -409,6 +468,114 @@ describe("Google Mock", () => {
     expect(apiClient.request.signal.aborted).toBe(true);
   });
 
+  test("includes customHeaders on invoke requests", async () => {
+    const apiClient = new MockApiClient({
+      fileName: "gemini-chat-001.json",
+    });
+    const llm = new ChatGoogle({
+      model: "gemini-3-pro-preview",
+      apiClient,
+      customHeaders: {
+        "X-LC-Test": "invoke-value",
+      },
+    });
+    await llm.invoke("What is 1+1?");
+    expect(apiClient.request.headers.get("X-LC-Test")).toBe("invoke-value");
+    expect(apiClient.request.headers.get("Content-Type")).toBe(
+      "application/json"
+    );
+  });
+
+  test("includes customHeaders on streaming requests", async () => {
+    const apiClient = new MockApiClient({
+      fileName: "gemini-stream-001.txt",
+      streaming: true,
+    });
+    const llm = new ChatGoogle({
+      model: "gemini-2.5-flash",
+      apiClient,
+      streaming: true,
+      customHeaders: {
+        "X-LC-Test": "stream-value",
+      },
+    });
+    for await (const _chunk of await llm.stream("Why is the sky blue?")) {
+      // consume stream so fetch completes
+    }
+    expect(apiClient.request.headers.get("X-LC-Test")).toBe("stream-value");
+    expect(apiClient.request.headers.get("Content-Type")).toBe(
+      "application/json"
+    );
+  });
+
+  test("includes per-invocation customHeaders on invoke requests", async () => {
+    const apiClient = new MockApiClient({
+      fileName: "gemini-chat-001.json",
+    });
+    const llm = new ChatGoogle({
+      model: "gemini-3-pro-preview",
+      apiClient,
+    });
+    await llm.invoke("What is 1+1?", {
+      customHeaders: {
+        "X-Per-Call": "per-call-value",
+      },
+    });
+    expect(apiClient.request.headers.get("X-Per-Call")).toBe("per-call-value");
+    expect(apiClient.request.headers.get("Content-Type")).toBe(
+      "application/json"
+    );
+  });
+
+  test("per-invocation customHeaders override constructor headers", async () => {
+    const apiClient = new MockApiClient({
+      fileName: "gemini-chat-001.json",
+    });
+    const llm = new ChatGoogle({
+      model: "gemini-3-pro-preview",
+      apiClient,
+      customHeaders: {
+        "X-Shared": "constructor-value",
+        "X-Constructor-Only": "stays",
+      },
+    });
+    await llm.invoke("What is 1+1?", {
+      customHeaders: {
+        "X-Shared": "per-call-value",
+        "X-Call-Only": "added",
+      },
+    });
+    expect(apiClient.request.headers.get("X-Shared")).toBe("per-call-value");
+    expect(apiClient.request.headers.get("X-Constructor-Only")).toBe("stays");
+    expect(apiClient.request.headers.get("X-Call-Only")).toBe("added");
+    expect(apiClient.request.headers.get("Content-Type")).toBe(
+      "application/json"
+    );
+  });
+
+  test("includes per-invocation customHeaders on streaming requests", async () => {
+    const apiClient = new MockApiClient({
+      fileName: "gemini-stream-001.txt",
+      streaming: true,
+    });
+    const llm = new ChatGoogle({
+      model: "gemini-2.5-flash",
+      apiClient,
+      streaming: true,
+    });
+    for await (const _chunk of await llm.stream("Why is the sky blue?", {
+      customHeaders: {
+        "X-Per-Call": "stream-per-call",
+      },
+    })) {
+      // consume stream so fetch completes
+    }
+    expect(apiClient.request.headers.get("X-Per-Call")).toBe("stream-per-call");
+    expect(apiClient.request.headers.get("Content-Type")).toBe(
+      "application/json"
+    );
+  });
+
   test("surfaces JSON error bodies from GCP streaming responses labeled as text/event-stream", async () => {
     const apiClient = new MockErrorApiClient({
       status: 400,
@@ -447,6 +614,57 @@ describe("Google Mock", () => {
     expect((caughtError as RequestError).message).not.toContain(
       "Request failed with status code 400"
     );
+  });
+
+  test("retries wait-style 429 responses through AsyncCaller in non-streaming invoke", async () => {
+    const apiClient = new MockErrorApiClient({
+      status: 429,
+      statusText: "Too Many Requests",
+      headers: {
+        "retry-after": "1",
+      },
+      bodyText: JSON.stringify({
+        error: {
+          message: "Rate limit exceeded, retry after 1 second",
+        },
+      }),
+    });
+
+    const llm = new ChatGoogle({
+      model: "gemini-2.5-flash",
+      apiClient,
+      maxRetries: 1,
+    });
+
+    await expect(llm.invoke("Hello")).rejects.toBeInstanceOf(RequestError);
+    expect(apiClient.calls).toBe(2);
+  });
+
+  test("does not retry quota-style 429 responses through AsyncCaller", async () => {
+    const apiClient = new MockErrorApiClient({
+      status: 429,
+      statusText: "Too Many Requests",
+      headers: {
+        "retry-after": "120",
+      },
+      bodyText: JSON.stringify({
+        error: {
+          message: "Usage quota exceeded",
+        },
+      }),
+    });
+
+    const llm = new ChatGoogle({
+      model: "gemini-2.5-flash",
+      apiClient,
+      maxRetries: 3,
+    });
+
+    await expect(llm.invoke("Hello")).rejects.toMatchObject({
+      name: "RequestError",
+      rateLimitType: "stop",
+    });
+    expect(apiClient.calls).toBe(1);
   });
 
   test("getLsParams normalizes provider and includes model metadata for web and node", () => {
@@ -578,61 +796,61 @@ describe("Google Mock", () => {
   ];
   const testReasoning3Tokens: TestReasoning[] = [
     {
-      model: "gemini-3-pro",
+      model: "gemini-3-pro-image",
       maxReasoningTokens: -1,
       expectIncludeThoughts: true,
       expectThinkingLevel: "HIGH",
     },
     {
-      model: "gemini-3-pro",
+      model: "gemini-3-pro-image",
       maxReasoningTokens: 0,
       expectIncludeThoughts: false,
       expectThinkingLevel: "LOW",
     },
     {
-      model: "gemini-3-pro",
+      model: "gemini-3-pro-image",
       maxReasoningTokens: 1000,
       expectIncludeThoughts: true,
       expectThinkingLevel: "LOW",
     },
     {
-      model: "gemini-3-pro",
+      model: "gemini-3-pro-image",
       maxReasoningTokens: 8000,
       expectIncludeThoughts: true,
       expectThinkingLevel: "LOW",
     },
     {
-      model: "gemini-3-pro",
+      model: "gemini-3-pro-image",
       maxReasoningTokens: 20000,
       expectIncludeThoughts: true,
       expectThinkingLevel: "HIGH",
     },
     {
-      model: "gemini-3.1-pro",
+      model: "gemini-3.1-pro-preview",
       maxReasoningTokens: -1,
       expectIncludeThoughts: true,
       expectThinkingLevel: "HIGH",
     },
     {
-      model: "gemini-3.1-pro",
+      model: "gemini-3.1-pro-preview",
       maxReasoningTokens: 0,
       expectIncludeThoughts: false,
       expectThinkingLevel: "LOW",
     },
     {
-      model: "gemini-3.1-pro",
+      model: "gemini-3.1-pro-preview",
       maxReasoningTokens: 1000,
       expectIncludeThoughts: true,
       expectThinkingLevel: "LOW",
     },
     {
-      model: "gemini-3.1-pro",
+      model: "gemini-3.1-pro-preview",
       maxReasoningTokens: 8000,
       expectIncludeThoughts: true,
       expectThinkingLevel: "MEDIUM",
     },
     {
-      model: "gemini-3.1-pro",
+      model: "gemini-3.1-pro-preview",
       maxReasoningTokens: 20000,
       expectIncludeThoughts: true,
       expectThinkingLevel: "HIGH",
@@ -696,6 +914,36 @@ describe("Google Mock", () => {
       maxReasoningTokens: 20000,
       expectIncludeThoughts: true,
       expectThinkingLevel: "HIGH",
+    },
+    {
+      model: "gemini-3.5-flash-lite",
+      maxReasoningTokens: 0,
+      expectIncludeThoughts: false,
+      expectThinkingLevel: "MINIMAL",
+    },
+    {
+      model: "gemini-3.6-flash",
+      maxReasoningTokens: 0,
+      expectIncludeThoughts: false,
+      expectThinkingLevel: "MINIMAL",
+    },
+    {
+      model: "gemini-3.7-flash",
+      maxReasoningTokens: 0,
+      expectIncludeThoughts: false,
+      expectThinkingLevel: "LOW",
+    },
+    {
+      model: "gemini-3.8-flash",
+      maxReasoningTokens: 0,
+      expectIncludeThoughts: false,
+      expectThinkingLevel: "LOW",
+    },
+    {
+      model: "gemini-3.8-flash",
+      maxReasoningTokens: 8000,
+      expectIncludeThoughts: true,
+      expectThinkingLevel: "MEDIUM",
     },
   ];
   const testReasoning25Effort: TestReasoning[] = [
@@ -774,49 +1022,49 @@ describe("Google Mock", () => {
   ];
   const testReasoning3Effort: TestReasoning[] = [
     {
-      model: "gemini-3-pro",
+      model: "gemini-3-pro-image",
       reasoningEffort: "minimal",
       expectIncludeThoughts: false,
       expectThinkingLevel: "LOW",
     },
     {
-      model: "gemini-3-pro",
+      model: "gemini-3-pro-image",
       reasoningEffort: "low",
       expectIncludeThoughts: true,
       expectThinkingLevel: "LOW",
     },
     {
-      model: "gemini-3-pro",
+      model: "gemini-3-pro-image",
       reasoningEffort: "medium",
       expectIncludeThoughts: true,
-      expectThinkingLevel: "HIGH",
+      expectThinkingLevel: "LOW",
     },
     {
-      model: "gemini-3-pro",
+      model: "gemini-3-pro-image",
       reasoningEffort: "high",
       expectIncludeThoughts: true,
       expectThinkingLevel: "HIGH",
     },
     {
-      model: "gemini-3.1-pro",
+      model: "gemini-3.1-pro-preview",
       reasoningEffort: "minimal",
       expectIncludeThoughts: false,
       expectThinkingLevel: "LOW",
     },
     {
-      model: "gemini-3.1-pro",
+      model: "gemini-3.1-pro-preview",
       reasoningEffort: "low",
       expectIncludeThoughts: true,
       expectThinkingLevel: "LOW",
     },
     {
-      model: "gemini-3.1-pro",
+      model: "gemini-3.1-pro-preview",
       reasoningEffort: "medium",
       expectIncludeThoughts: true,
       expectThinkingLevel: "MEDIUM",
     },
     {
-      model: "gemini-3.1-pro",
+      model: "gemini-3.1-pro-preview",
       reasoningEffort: "high",
       expectIncludeThoughts: true,
       expectThinkingLevel: "HIGH",
@@ -868,6 +1116,51 @@ describe("Google Mock", () => {
       reasoningEffort: "high",
       expectIncludeThoughts: true,
       expectThinkingLevel: "HIGH",
+    },
+    {
+      model: "gemini-3.8-flash",
+      reasoningEffort: "minimal",
+      expectIncludeThoughts: false,
+      expectThinkingLevel: "LOW",
+    },
+    {
+      model: "gemini-3.8-flash",
+      reasoningEffort: "low",
+      expectIncludeThoughts: true,
+      expectThinkingLevel: "LOW",
+    },
+  ];
+
+  const testReasoning4Effort: TestReasoning[] = [
+    {
+      model: "gemini-4-carbon",
+      reasoningEffort: "xhigh",
+      expectIncludeThoughts: true,
+      expectThinkingLevel: "HIGH",
+    },
+    {
+      model: "gemini-4-hydrogen",
+      reasoningEffort: "xhigh",
+      expectIncludeThoughts: true,
+      expectThinkingLevel: "XHIGH",
+    },
+    {
+      model: "gemini-4-neon",
+      reasoningEffort: "xhigh",
+      expectIncludeThoughts: true,
+      expectThinkingLevel: "XHIGH",
+    },
+    {
+      model: "gemini-helium",
+      reasoningEffort: "minimal",
+      expectIncludeThoughts: false,
+      expectThinkingLevel: "MINIMAL",
+    },
+    {
+      model: "gemini-helium",
+      reasoningEffort: "xhigh",
+      expectIncludeThoughts: true,
+      expectThinkingLevel: "XHIGH",
     },
   ];
 
@@ -876,6 +1169,7 @@ describe("Google Mock", () => {
     ...testReasoning3Tokens,
     ...testReasoning25Effort,
     ...testReasoning3Effort,
+    ...testReasoning4Effort,
   ];
 
   describe.each(testReasoning)(
@@ -904,6 +1198,19 @@ describe("Google Mock", () => {
       });
     }
   );
+
+  test("omits thinkingBudget 0 for gemini-2.5-flash on the Gemini API", async () => {
+    const llm = newChatGoogle({
+      model: "gemini-2.5-flash",
+      responseFile: "gemini-chat-001.json",
+      maxReasoningTokens: 0,
+      platformType: "gai",
+    });
+    await llm.invoke("What is 1+1?");
+    expect(
+      recorder?.request?.body?.generationConfig?.thinkingConfig
+    ).toBeUndefined();
+  });
 
   describe("streaming usage_metadata", () => {
     test("each chunk carries delta usage_metadata that sums to correct totals", async () => {
@@ -978,6 +1285,101 @@ describe("Google Mock", () => {
 
       expect(res).toBeDefined();
       expect(res!.usage_metadata).toBeUndefined();
+    });
+  });
+
+  describe("llmOutput.tokenUsage across call styles (#11424)", () => {
+    test("invoke(), streaming off", async () => {
+      let callbackResult: LLMResult | undefined;
+      const llm = new ChatGoogle({
+        model: "gemini-3.8-flash",
+        apiClient: new MockApiClient({ fileName: "gemini-chat-001.json" }),
+        callbacks: [
+          {
+            async handleLLMEnd(output: LLMResult) {
+              callbackResult = output;
+            },
+          },
+        ],
+      });
+
+      const result = await llm.invoke("What is 1+1?");
+
+      expect(callbackResult?.llmOutput?.tokenUsage).toEqual({
+        promptTokens: result.usage_metadata!.input_tokens,
+        completionTokens: result.usage_metadata!.output_tokens,
+        totalTokens: result.usage_metadata!.total_tokens,
+      });
+    });
+
+    test("invoke({streaming: true})", async () => {
+      let callbackResult: LLMResult | undefined;
+      const llm = new ChatGoogle({
+        model: "gemini-3.8-flash",
+        streaming: true,
+        apiClient: new MockApiClient({
+          fileName: "gemini-stream-001.txt",
+          streaming: true,
+        }),
+        callbacks: [
+          {
+            async handleLLMEnd(output: LLMResult) {
+              callbackResult = output;
+            },
+          },
+        ],
+      });
+
+      const result = await llm.invoke("Why is the sky blue?");
+
+      // Message-level usage_metadata is the concatenated, correct total.
+      expect(result.usage_metadata).toMatchObject({
+        input_tokens: 10,
+        output_tokens: 12,
+        total_tokens: 22,
+      });
+
+      // llmOutput.tokenUsage should agree with it.
+      expect(callbackResult?.llmOutput?.tokenUsage).toEqual({
+        promptTokens: 10,
+        completionTokens: 12,
+        totalTokens: 22,
+      });
+    });
+
+    test(".stream()", async () => {
+      let callbackResult: LLMResult | undefined;
+      const llm = new ChatGoogle({
+        model: "gemini-3.8-flash",
+        apiClient: new MockApiClient({
+          fileName: "gemini-stream-001.txt",
+          streaming: true,
+        }),
+        callbacks: [
+          {
+            async handleLLMEnd(output: LLMResult) {
+              callbackResult = output;
+            },
+          },
+        ],
+      });
+
+      let res: AIMessageChunk | null = null;
+      for await (const chunk of await llm.stream("Why is the sky blue?")) {
+        res = res ? res.concat(chunk) : chunk;
+      }
+
+      expect(res?.usage_metadata).toMatchObject({
+        input_tokens: 10,
+        output_tokens: 12,
+        total_tokens: 22,
+      });
+
+      expect(callbackResult?.llmOutput?.tokenUsage).toEqual({
+        promptTokens: 10,
+        completionTokens: 12,
+        totalTokens: 22,
+      });
     });
   });
 
@@ -1476,5 +1878,190 @@ describe("withStructuredOutput type narrowing", () => {
     const result = model.withStructuredOutput(schema);
     const _check: typeof result extends Runnable ? true : never = true;
     assertType<true>(_check);
+  });
+});
+
+test.each([true, false])(
+  "usage-only streaming respects streamUsage=%s",
+  async (streamUsage) => {
+    const llm = new ChatGoogle({
+      model: "gemini-4-argon",
+      streamUsage,
+      apiClient: new MockStreamingApiClient([
+        {
+          candidates: [
+            {
+              content: { parts: [{ text: "Hello" }], role: "model" },
+              finishReason: "STOP",
+            },
+          ],
+          usageMetadata: {
+            promptTokenCount: 5,
+            candidatesTokenCount: 1,
+            totalTokenCount: 6,
+          },
+        },
+        {},
+        {
+          usageMetadata: {
+            promptTokenCount: 5,
+            candidatesTokenCount: 3,
+            totalTokenCount: 8,
+          },
+        },
+        {
+          candidates: [],
+          usageMetadata: {
+            promptTokenCount: 5,
+            candidatesTokenCount: 4,
+            totalTokenCount: 9,
+          },
+        },
+      ]),
+    });
+    const chunks: AIMessageChunk[] = [];
+    for await (const chunk of await llm.stream("Hello")) chunks.push(chunk);
+    expect(chunks).toHaveLength(streamUsage ? 3 : 1);
+    expect(chunks[0].content).toBe("Hello");
+    if (streamUsage) {
+      expect(chunks[1].usage_metadata).toMatchObject({
+        input_tokens: 0,
+        output_tokens: 2,
+        total_tokens: 2,
+      });
+      expect(chunks[2].usage_metadata).toMatchObject({
+        input_tokens: 0,
+        output_tokens: 1,
+        total_tokens: 1,
+      });
+      expect(chunks.reduce((a, b) => a.concat(b)).usage_metadata).toMatchObject(
+        { input_tokens: 5, output_tokens: 4, total_tokens: 9 }
+      );
+    } else {
+      expect(chunks[0].usage_metadata).toBeUndefined();
+    }
+  }
+);
+
+describe("Section 3 handler invocationParams & response metadata", () => {
+  test("GenerateContentApiHandler nests imageConfig and passes new GenContent parameters", () => {
+    const llm = new ChatGoogle({
+      model: "gemini-nano-banana-3",
+      apiKey: "test-key",
+      imageConfig: {
+        aspect_ratio: "16:9",
+        image_size: "4K",
+        background: "transparent",
+        task: "upscale",
+        delivery: "inline",
+        mime_type: "image/png",
+      },
+      responseMimeType: "text/plain",
+      responseFormat: {
+        image: {
+          aspectRatio: "16:9",
+          imageSize: "2k",
+          mimeType: "image/png",
+          background: "transparent",
+        },
+      },
+      thinkingConfig: { includeThoughts: true, thinkingLevel: "HIGH" },
+      audioTranscriptionConfig: { mode: "SMART", diarization: false },
+      enableAffectiveDialog: true,
+      translationConfig: {
+        sourceLanguageCode: "en",
+        targetLanguageCode: "es",
+      },
+      labels: { env: "test" },
+      cacheControl: { mode: "OFF" },
+      store: false,
+    });
+
+    const params = llm.invocationParams();
+    expect(params).toMatchObject({
+      labels: { env: "test" },
+      cacheControl: { mode: "OFF" },
+      store: false,
+      generationConfig: {
+        responseMimeType: "text/plain",
+        responseFormat: {
+          image: {
+            aspectRatio: "ASPECT_RATIO_SIXTEEN_BY_NINE",
+            imageSize: "IMAGE_SIZE_TWO_K",
+            mimeType: "IMAGE_PNG",
+          },
+        },
+        thinkingConfig: { includeThoughts: true, thinkingLevel: "HIGH" },
+        audioTranscriptionConfig: { mode: "SMART", diarization: false },
+        enableAffectiveDialog: true,
+        translationConfig: {
+          sourceLanguageCode: "en",
+          targetLanguageCode: "es",
+        },
+        imageConfig: {
+          aspectRatio: "16:9",
+          imageSize: "4K",
+          background: "TRANSPARENT",
+          task: "UPSCALE",
+        },
+      },
+    });
+    // Ensure imageConfig fields are nested under generationConfig.imageConfig, not top-level generationConfig
+    expect(params.generationConfig).not.toHaveProperty("aspectRatio");
+    expect(params.generationConfig).not.toHaveProperty("background");
+  });
+
+  test("InteractionsApiHandler sends structured_speech_config and new Interactions parameters", () => {
+    const llm = new ChatGoogle({
+      model: "gemini-nano-banana-3",
+      apiKey: "test-key",
+      apiHandler: "interactions",
+      speechConfig: {
+        languageCode: "en-US",
+        textNormalization: "ENABLED",
+        voiceConfig: { voice: "Kore" },
+      },
+      responseFormat: {
+        image: {
+          aspectRatio: "1:1",
+          imageSize: "2k",
+          mimeType: "IMAGE/PNG",
+          background: "TRANSPARENT",
+        },
+      },
+      imageConfig: { task: "UPSCALE" },
+      streamFunctionCallArguments: true,
+      transcriptionConfig: { mode: "smart" },
+      videoConfig: { task: "text_to_video" },
+      labels: { team: "ml" },
+      maxTotalTokens: "10000",
+      store: true,
+    });
+
+    const params = llm.invocationParams();
+    expect(params).toMatchObject({
+      model: "gemini-nano-banana-3",
+      labels: { team: "ml" },
+      max_total_tokens: "10000",
+      store: true,
+      response_format: {
+        type: "image",
+        aspect_ratio: "1:1",
+        image_size: "2K",
+        mime_type: "image/png",
+        background: "transparent",
+      },
+      generation_config: {
+        image_config: { task: "upscale" },
+        structured_speech_config: {
+          speakers: [{ voice: "Kore", language: "en-US" }],
+          text_normalization: "enabled",
+        },
+        stream_function_call_arguments: true,
+        transcription_config: { mode: "smart" },
+        video_config: { task: "text_to_video" },
+      },
+    });
+    expect(params.generation_config).not.toHaveProperty("speech_config");
   });
 });

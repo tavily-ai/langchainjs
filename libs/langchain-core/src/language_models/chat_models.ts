@@ -6,11 +6,11 @@ import {
   type BaseMessageLike,
   coerceMessageLikeToMessage,
   AIMessageChunk,
-  isAIMessageChunk,
   isBaseMessage,
   isAIMessage,
   MessageOutputVersion,
 } from "../messages/index.js";
+import { ChatGenerationChunkAggregator } from "./stream_aggregation.js";
 import {
   convertToOpenAIImageBlock,
   isURLContentBlock,
@@ -49,14 +49,16 @@ import {
   RunnableLambda,
   RunnableToolLike,
 } from "../runnables/base.js";
-import { concat } from "../utils/stream.js";
 import {
   getSchemaDescription,
   InteropZodType,
   isInteropZodSchema,
 } from "../utils/types/zod.js";
-import { ModelAbortError } from "../errors/index.js";
-import { callbackHandlerPrefersStreaming } from "../callbacks/base.js";
+import { IncompleteStreamError, ModelAbortError } from "../errors/index.js";
+import {
+  callbackHandlerPrefersChatModelStreamEvents,
+  callbackHandlerPrefersStreaming,
+} from "../callbacks/base.js";
 import { toJsonSchema } from "../utils/json_schema.js";
 import { getEnvironmentVariable } from "../utils/env.js";
 import { castStandardMessageContent, iife } from "./utils.js";
@@ -65,6 +67,21 @@ import {
   type SerializableSchema,
 } from "../utils/standard_schema.js";
 import { assembleStructuredOutputPipeline } from "./structured_output.js";
+import type { ChatModelStreamEvent } from "./event.js";
+import { ChatModelStream } from "./stream.js";
+import { convertChunksToEvents } from "./compat.js";
+import {
+  correctFinishFields,
+  eventHasFinishSignal,
+  hasFinishSignal,
+} from "./finish_reason.js";
+import {
+  EventStreamCallbackHandlerInput,
+  StreamEvent,
+} from "../tracers/event_stream.js";
+import { IterableReadableStream } from "../utils/stream.js";
+
+export { ChatGenerationChunkAggregator } from "./stream_aggregation.js";
 
 // oxlint-disable-next-line @typescript-eslint/no-explicit-any
 export type ToolChoice = string | Record<string, any> | "auto" | "any";
@@ -102,6 +119,27 @@ export type BaseChatModelParams = BaseLanguageModelParams & {
    * - If false (default), will always use streaming case if available.
    */
   disableStreaming?: boolean;
+  /**
+   * Whether to throw when a streamed response ends without a finish signal.
+   *
+   * A provider can close a stream early without sending an error. Without
+   * this check, the chunks received so far are returned as a complete message.
+   *
+   * - If true, throw an `IncompleteStreamError` when a stream ends without any
+   *   chunk carrying `finish_reason`, `normalized_finish_reason` or
+   *   `finish_state` in its response metadata.
+   * - If false, never throw.
+   * - If unset (default), use the integration's default. Integrations whose
+   *   APIs always end a stream with a finish signal enable the check; others
+   *   leave it off.
+   *
+   * Only set it to true for models that always send a finish reason. When set
+   * to true, if a model doesn't send one, every stream throws.
+   *
+   * Set it to false for servers that do not send a finish reason, such as
+   * some OpenAI-compatible endpoints.
+   */
+  requireFinishSignal?: boolean;
   /**
    * Version of `AIMessage` output format to store in message content.
    *
@@ -156,6 +194,22 @@ export type BaseChatModelCallOptions = BaseLanguageModelCallOptions & {
    */
   outputVersion?: MessageOutputVersion;
 };
+
+/**
+ * Builds the abort error for a model call. The signal's reason is kept as the
+ * `cause` so tracing can tell a deliberate cancel from any other abort.
+ */
+function abortError(
+  signal: AbortSignal | undefined,
+  partialOutput?: AIMessageChunk
+): ModelAbortError {
+  const error = new ModelAbortError(
+    "Model invocation was aborted.",
+    partialOutput
+  );
+  if (signal?.reason !== undefined) error.cause = signal.reason;
+  return error;
+}
 
 function _formatForTracing(messages: BaseMessage[]): BaseMessage[] {
   const messagesToTrace: BaseMessage[] = [];
@@ -223,6 +277,8 @@ export abstract class BaseChatModel<
 
   disableStreaming = false;
 
+  requireFinishSignal?: boolean;
+
   outputVersion?: MessageOutputVersion;
 
   get callKeys(): string[] {
@@ -231,6 +287,7 @@ export abstract class BaseChatModel<
 
   constructor(fields: BaseChatModelParams) {
     super(fields);
+    this.requireFinishSignal = fields.requireFinishSignal;
     this.outputVersion = iife(() => {
       const outputVersion =
         fields.outputVersion ?? getEnvironmentVariable("LC_OUTPUT_VERSION");
@@ -239,6 +296,74 @@ export abstract class BaseChatModel<
       }
       return "v0";
     });
+  }
+
+  /**
+   * Whether a stream must end with a finish signal.
+   *
+   * Integrations whose APIs always send a finish signal override this to
+   * return `this.requireFinishSignal !== false`.
+   */
+  protected _requiresFinishSignal(): boolean {
+    return this.requireFinishSignal === true;
+  }
+
+  /**
+   * Throws an `IncompleteStreamError` if the aggregated stream carried no
+   * finish signal.
+   * @internal
+   */
+  protected _throwIfStreamIncomplete(
+    aggregated: ChatGenerationChunk | undefined
+  ): void {
+    if (!this._requiresFinishSignal()) return;
+    // A stream cut off before its first chunk carried no finish signal either.
+    if (aggregated === undefined) {
+      throw new IncompleteStreamError(this._incompleteStreamMessage());
+    }
+    if (
+      hasFinishSignal(aggregated.message.response_metadata) ||
+      hasFinishSignal(aggregated.generationInfo)
+    ) {
+      return;
+    }
+    throw new IncompleteStreamError(this._incompleteStreamMessage(), {
+      rawMessage: aggregated.message,
+    });
+  }
+
+  /**
+   * Throws an `IncompleteStreamError` when the event stream ends without a
+   * `message-finish` event, or with one that carries no finish reason.
+   * @internal
+   */
+  protected async *_checkFinishEvents(
+    events: AsyncIterable<ChatModelStreamEvent>
+  ): AsyncGenerator<ChatModelStreamEvent> {
+    const required = this._requiresFinishSignal();
+    let sawEvent = false;
+    let sawFinish = false;
+    for await (const event of events) {
+      sawEvent = true;
+      if (event.event === "message-finish") {
+        sawFinish = true;
+        if (required && !eventHasFinishSignal(event)) {
+          throw new IncompleteStreamError(this._incompleteStreamMessage());
+        }
+      }
+      yield event;
+    }
+    if (required && sawEvent && !sawFinish) {
+      throw new IncompleteStreamError(this._incompleteStreamMessage());
+    }
+  }
+
+  private _incompleteStreamMessage(): string {
+    return (
+      `${this.getName()} stream ended without a finish signal, so the ` +
+      "response may be incomplete. If this model doesn't send a finish " +
+      "reason, set `requireFinishSignal: false`."
+    );
   }
 
   _combineLLMOutput?(
@@ -298,6 +423,181 @@ export abstract class BaseChatModel<
     throw new Error("Not implemented.");
   }
 
+  /**
+   * Stream chat model events using the new content-block-centric protocol.
+   *
+   * Override this method to provide native event streaming from the provider SDK.
+   * The default implementation bridges from `_streamResponseChunks` by
+   * synthesizing lifecycle events from `ChatGenerationChunk` objects.
+   *
+   * ## Event lifecycle
+   *
+   * ```
+   * MessageStart
+   *   -> ContentBlockStart(index, contentBlock)
+   *     -> ContentBlockDelta(index, delta) ...
+   *   -> ContentBlockFinish(index, contentBlock)
+   * -> MessageFinish(reason, usage?)
+   * ```
+   *
+   * Content blocks may interleave (e.g., parallel tool calls). The only
+   * invariant: a block's start precedes its deltas, and its deltas precede
+   * its finish.
+   *
+   * @param messages - The input messages.
+   * @param options - Parsed call options.
+   * @param runManager - Optional callback manager for the run.
+   * @returns An async generator of {@link ChatModelStreamEvent}.
+   */
+  async *_streamChatModelEvents(
+    messages: BaseMessage[],
+    options: this["ParsedCallOptions"],
+    runManager?: CallbackManagerForLLMRun
+  ): AsyncGenerator<ChatModelStreamEvent> {
+    // Default: bridge from legacy _streamResponseChunks
+    const chunks = this._streamResponseChunks(messages, options, runManager);
+    yield* convertChunksToEvents(chunks, { signal: options.signal });
+  }
+
+  streamEvents(
+    input: BaseLanguageModelInput,
+    options: Partial<CallOptions> & { version: "v2" },
+    streamOptions?: Omit<EventStreamCallbackHandlerInput, "autoClose">
+  ): IterableReadableStream<StreamEvent>;
+
+  streamEvents(
+    input: BaseLanguageModelInput,
+    options: Partial<CallOptions> & {
+      version: "v2";
+      encoding: "text/event-stream";
+    },
+    streamOptions?: Omit<EventStreamCallbackHandlerInput, "autoClose">
+  ): IterableReadableStream<Uint8Array>;
+
+  /**
+   * @deprecated Use version "v2" or `.stream()` instead.
+   */
+  streamEvents(
+    input: BaseLanguageModelInput,
+    options: Partial<CallOptions> & { version: "v1" },
+    streamOptions?: Omit<EventStreamCallbackHandlerInput, "autoClose">
+  ): IterableReadableStream<StreamEvent>;
+
+  /**
+   * @deprecated Use version "v2" or `.stream()` instead.
+   */
+  streamEvents(
+    input: BaseLanguageModelInput,
+    options: Partial<CallOptions> & {
+      version: "v1";
+      encoding: "text/event-stream";
+    },
+    streamOptions?: Omit<EventStreamCallbackHandlerInput, "autoClose">
+  ): IterableReadableStream<Uint8Array>;
+
+  streamEvents(
+    input: BaseLanguageModelInput,
+    options: Partial<CallOptions> & { version: "v1" | "v2" },
+    streamOptions?: Omit<EventStreamCallbackHandlerInput, "autoClose">
+  ): IterableReadableStream<StreamEvent>;
+
+  streamEvents(
+    input: BaseLanguageModelInput,
+    options: Partial<CallOptions> & {
+      version: "v1" | "v2";
+      encoding: "text/event-stream";
+    },
+    streamOptions?: Omit<EventStreamCallbackHandlerInput, "autoClose">
+  ): IterableReadableStream<Uint8Array>;
+
+  /**
+   * Create a {@link ChatModelStream} for the given input.
+   *
+   * Returns a stream object that is both `AsyncIterable<ChatModelStreamEvent>`
+   * and `PromiseLike<AIMessage>`, with typed sub-stream accessors for
+   * `.text`, `.toolCalls`, `.reasoning`, and `.usage`.
+   *
+   * @param input - The input messages.
+   * @param options - Optional call options.
+   * @returns A {@link ChatModelStream}.
+   *
+   * When `options.version` is `"v1"` or `"v2"`, this delegates to
+   * {@link Runnable.streamEvents} for callback-based tracing events instead.
+   *
+   * @example
+   * ```ts
+   * const stream = model.streamEvents([{ role: "user", content: "Hello" }]);
+   *
+   * // Stream text
+   * for await (const token of stream.text) {
+   *   process.stdout.write(token);
+   * }
+   *
+   * // Stream tool calls
+   * for await (const toolCall of stream.toolCalls) {
+   *   console.log(toolCall);
+   * }
+   *
+   * // Stream reasoning
+   * for await (const reasoning of stream.reasoning) {
+   *   console.log(reasoning);
+   * }
+   *
+   * // Stream usage
+   * for await (const usage of stream.usage) {
+   *   console.log(usage);
+   * }
+   *
+   * // Or await the full message
+   * const message = await stream;
+   * ```
+   */
+  streamEvents(
+    input: BaseLanguageModelInput,
+    options?: Partial<CallOptions>
+  ): ChatModelStream;
+
+  streamEvents(
+    input: BaseLanguageModelInput,
+    options?: Partial<CallOptions> & {
+      version?: "v1" | "v2";
+      encoding?: "text/event-stream" | undefined;
+    },
+    streamOptions?: Omit<EventStreamCallbackHandlerInput, "autoClose">
+  ): ChatModelStream | IterableReadableStream<StreamEvent | Uint8Array> {
+    if (options?.version === "v1" || options?.version === "v2") {
+      return super.streamEvents(
+        input,
+        options as Partial<CallOptions> & {
+          version: "v1" | "v2";
+          encoding?: "text/event-stream" | undefined;
+        },
+        streamOptions
+      );
+    }
+
+    const prompt = BaseChatModel._convertInputToPromptValue(input);
+    const messages = prompt.toChatMessages();
+    const [, callOptions] =
+      this._separateRunnableConfigFromCallOptionsCompat(options);
+
+    const generator = this._checkFinishEvents(
+      this._streamChatModelEvents(messages, callOptions)
+    );
+
+    return new ChatModelStream(generator);
+  }
+
+  /**
+   * @deprecated Use {@link BaseChatModel.streamEvents} instead. This method will be removed in the next major version.
+   */
+  streamV2(
+    input: BaseLanguageModelInput,
+    options?: Partial<CallOptions>
+  ): ChatModelStream {
+    return this.streamEvents(input, options);
+  }
+
   async *_streamIterator(
     input: BaseLanguageModelInput,
     options?: Partial<CallOptions>
@@ -319,6 +619,7 @@ export abstract class BaseChatModel<
         ...runnableConfig.metadata,
         ...this.getLsParamsWithDefaults(callOptions),
       };
+      const invocationParams = this._getInvocationParamsForTracing(callOptions);
       const callbackManager_ = await CallbackManager.configure(
         runnableConfig.callbacks,
         this.callbacks,
@@ -326,11 +627,15 @@ export abstract class BaseChatModel<
         this.tags,
         inheritableMetadata,
         this.metadata,
-        { verbose: this.verbose }
+        {
+          verbose: this.verbose,
+          tracerInheritableMetadata:
+            this._filterInvocationParamsForTracing(invocationParams),
+        }
       );
       const extra = {
-        options: callOptions,
-        invocation_params: this?.invocationParams(callOptions),
+        options: this._getCallOptionsForTracing(callOptions, invocationParams),
+        invocation_params: invocationParams,
         batch_size: 1,
       };
       const outputVersion = callOptions.outputVersion ?? this.outputVersion;
@@ -344,9 +649,8 @@ export abstract class BaseChatModel<
         undefined,
         runnableConfig.runName
       );
+      const aggregator = new ChatGenerationChunkAggregator();
       let generationChunk: ChatGenerationChunk | undefined;
-      // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-      let llmOutput: Record<string, any> | undefined;
       try {
         for await (const chunk of this._streamResponseChunks(
           messages,
@@ -369,26 +673,12 @@ export abstract class BaseChatModel<
           } else {
             yield chunk.message as OutputMessageType;
           }
-          if (!generationChunk) {
-            generationChunk = chunk;
-          } else {
-            generationChunk = generationChunk.concat(chunk);
-          }
-          if (
-            isAIMessageChunk(chunk.message) &&
-            chunk.message.usage_metadata !== undefined
-          ) {
-            llmOutput = {
-              tokenUsage: {
-                promptTokens: chunk.message.usage_metadata.input_tokens,
-                completionTokens: chunk.message.usage_metadata.output_tokens,
-                totalTokens: chunk.message.usage_metadata.total_tokens,
-              },
-            };
-          }
+          aggregator.add(chunk);
         }
         // Throw error if stream ended due to abort (provider returned early)
         callOptions.signal?.throwIfAborted();
+        generationChunk = aggregator.result();
+        this._throwIfStreamIncomplete(generationChunk);
       } catch (err) {
         await Promise.all(
           (runManagers ?? []).map((runManager) =>
@@ -396,6 +686,22 @@ export abstract class BaseChatModel<
           )
         );
         throw err;
+      }
+      // Built from the fully-accumulated chunk, not any single chunk's delta.
+      let llmOutput: LLMResult["llmOutput"];
+      if (
+        generationChunk &&
+        AIMessageChunk.isInstance(generationChunk.message) &&
+        generationChunk.message.usage_metadata !== undefined
+      ) {
+        llmOutput = {
+          tokenUsage: {
+            promptTokens: generationChunk.message.usage_metadata.input_tokens,
+            completionTokens:
+              generationChunk.message.usage_metadata.output_tokens,
+            totalTokens: generationChunk.message.usage_metadata.total_tokens,
+          },
+        };
       }
       await Promise.all(
         (runManagers ?? []).map((runManager) =>
@@ -455,6 +761,8 @@ export abstract class BaseChatModel<
         ...handledOptions.metadata,
         ...this.getLsParamsWithDefaults(parsedOptions),
       };
+      const invocationParams =
+        this._getInvocationParamsForTracing(parsedOptions);
       // create callback manager and start run
       const callbackManager_ = await CallbackManager.configure(
         handledOptions.callbacks,
@@ -463,11 +771,18 @@ export abstract class BaseChatModel<
         this.tags,
         inheritableMetadata,
         this.metadata,
-        { verbose: this.verbose }
+        {
+          verbose: this.verbose,
+          tracerInheritableMetadata:
+            this._filterInvocationParamsForTracing(invocationParams),
+        }
       );
       const extra = {
-        options: parsedOptions,
-        invocation_params: this?.invocationParams(parsedOptions),
+        options: this._getCallOptionsForTracing(
+          parsedOptions,
+          invocationParams
+        ),
+        invocation_params: invocationParams,
         batch_size: 1,
       };
       runManagers = await callbackManager_?.handleChatModelStart(
@@ -487,10 +802,76 @@ export abstract class BaseChatModel<
     // Even if stream is not explicitly called, check if model is implicitly
     // called from streamEvents() or streamLog() to get all streamed events.
     // Bail out if _streamResponseChunks not overridden
+    const hasChatModelStreamEventHandler = !!runManagers?.[0].handlers.find(
+      callbackHandlerPrefersChatModelStreamEvents
+    );
     const hasStreamingHandler = !!runManagers?.[0].handlers.find(
       callbackHandlerPrefersStreaming
     );
     if (
+      hasChatModelStreamEventHandler &&
+      !this.disableStreaming &&
+      baseMessages.length === 1 &&
+      (this._streamChatModelEvents !==
+        BaseChatModel.prototype._streamChatModelEvents ||
+        this._streamResponseChunks !==
+          BaseChatModel.prototype._streamResponseChunks)
+    ) {
+      try {
+        let sawEvent = false;
+        const runManager = runManagers?.[0];
+        const events = this._checkFinishEvents(
+          this._streamChatModelEvents(baseMessages[0], parsedOptions)
+        );
+        const forwardedEvents = {
+          async *[Symbol.asyncIterator]() {
+            for await (const event of events) {
+              parsedOptions.signal?.throwIfAborted();
+              sawEvent = true;
+              const streamEvent =
+                event.event === "message-start" &&
+                event.id == null &&
+                runManager?.runId != null
+                  ? { ...event, id: `run-${runManager.runId}` }
+                  : event;
+              await runManager?.handleChatModelStreamEvent(streamEvent);
+              yield streamEvent;
+            }
+          },
+        };
+        const message = await new ChatModelStream(forwardedEvents);
+        parsedOptions.signal?.throwIfAborted();
+        if (!sawEvent) {
+          throw new Error("Received empty response from chat model call.");
+        }
+        if (message.id == null) {
+          const runId = runManagers?.at(0)?.runId;
+          if (runId != null) message._updateId(`run-${runId}`);
+        }
+        const generation: ChatGeneration = {
+          text: message.text,
+          message,
+        };
+        generations.push([generation]);
+        const llmOutput =
+          message.usage_metadata !== undefined
+            ? {
+                tokenUsage: {
+                  promptTokens: message.usage_metadata.input_tokens,
+                  completionTokens: message.usage_metadata.output_tokens,
+                  totalTokens: message.usage_metadata.total_tokens,
+                },
+              }
+            : undefined;
+        await runManagers?.[0].handleLLMEnd({
+          generations,
+          llmOutput,
+        });
+      } catch (e) {
+        await runManagers?.[0].handleLLMError(e);
+        throw e;
+      }
+    } else if (
       hasStreamingHandler &&
       !this.disableStreaming &&
       baseMessages.length === 1 &&
@@ -503,56 +884,54 @@ export abstract class BaseChatModel<
           parsedOptions,
           runManagers?.[0]
         );
-        let aggregated: ChatGenerationChunk | undefined;
-        // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-        let llmOutput: Record<string, any> | undefined;
+        const aggregator = new ChatGenerationChunkAggregator();
         for await (const chunk of stream) {
           // Check for abort signal - throw ModelAbortError with partial output
           if (parsedOptions.signal?.aborted) {
-            const partialMessage = aggregated?.message as
+            const partialMessage = aggregator.result()?.message as
               | AIMessageChunk
               | undefined;
-            throw new ModelAbortError(
-              "Model invocation was aborted.",
-              partialMessage
-            );
+            throw abortError(parsedOptions.signal, partialMessage);
           }
           if (chunk.message.id == null) {
             const runId = runManagers?.at(0)?.runId;
             if (runId != null) chunk.message._updateId(`run-${runId}`);
           }
-          if (aggregated === undefined) {
-            aggregated = chunk;
-          } else {
-            aggregated = concat(aggregated, chunk);
-          }
-          if (
-            isAIMessageChunk(chunk.message) &&
-            chunk.message.usage_metadata !== undefined
-          ) {
-            llmOutput = {
-              tokenUsage: {
-                promptTokens: chunk.message.usage_metadata.input_tokens,
-                completionTokens: chunk.message.usage_metadata.output_tokens,
-                totalTokens: chunk.message.usage_metadata.total_tokens,
-              },
-            };
-          }
+          aggregator.add(chunk);
         }
+        const aggregated = aggregator.result();
         // Check if stream ended due to abort (provider returned early)
         if (parsedOptions.signal?.aborted) {
           const partialMessage = aggregated?.message as
             | AIMessageChunk
             | undefined;
-          throw new ModelAbortError(
-            "Model invocation was aborted.",
-            partialMessage
-          );
+          throw abortError(parsedOptions.signal, partialMessage);
         }
         if (aggregated === undefined) {
           throw new Error("Received empty response from chat model call.");
         }
+        this._throwIfStreamIncomplete(aggregated);
+        if (outputVersion === "v1") {
+          aggregated.message = castStandardMessageContent(
+            aggregated.message
+          ) as AIMessageChunk;
+        }
+        correctFinishFields(aggregated.message);
         generations.push([aggregated]);
+        // Built from the fully-accumulated chunk, same as _streamIterator above.
+        let llmOutput: LLMResult["llmOutput"];
+        if (
+          AIMessageChunk.isInstance(aggregated.message) &&
+          aggregated.message.usage_metadata !== undefined
+        ) {
+          llmOutput = {
+            tokenUsage: {
+              promptTokens: aggregated.message.usage_metadata.input_tokens,
+              completionTokens: aggregated.message.usage_metadata.output_tokens,
+              totalTokens: aggregated.message.usage_metadata.total_tokens,
+            },
+          };
+        }
         await runManagers?.[0].handleLLMEnd({
           generations,
           llmOutput,
@@ -600,6 +979,9 @@ export abstract class BaseChatModel<
                 ...result.llmOutput,
                 ...result.generations[0].message.response_metadata,
               };
+            }
+            for (const generation of result.generations) {
+              correctFinishFields(generation.message);
             }
             generations[i] = result.generations;
             llmOutputs[i] = result.llmOutput;
@@ -658,6 +1040,7 @@ export abstract class BaseChatModel<
       ...handledOptions.metadata,
       ...this.getLsParamsWithDefaults(parsedOptions),
     };
+    const invocationParams = this._getInvocationParamsForTracing(parsedOptions);
     // create callback manager and start run
     const callbackManager_ = await CallbackManager.configure(
       handledOptions.callbacks,
@@ -666,11 +1049,15 @@ export abstract class BaseChatModel<
       this.tags,
       inheritableMetadata,
       this.metadata,
-      { verbose: this.verbose }
+      {
+        verbose: this.verbose,
+        tracerInheritableMetadata:
+          this._filterInvocationParamsForTracing(invocationParams),
+      }
     );
     const extra = {
-      options: parsedOptions,
-      invocation_params: this?.invocationParams(parsedOptions),
+      options: this._getCallOptionsForTracing(parsedOptions, invocationParams),
+      invocation_params: invocationParams,
       batch_size: 1,
     };
     const runManagers = await callbackManager_?.handleChatModelStart(
@@ -859,6 +1246,19 @@ export abstract class BaseChatModel<
     }
 
     return { generations, llmOutput } as LLMResult;
+  }
+
+  protected _getInvocationParamsForTracing(
+    options?: this["ParsedCallOptions"]
+  ): ReturnType<this["invocationParams"]> {
+    return this.invocationParams(options);
+  }
+
+  protected _getCallOptionsForTracing(
+    options: this["ParsedCallOptions"],
+    _invocationParams: ReturnType<this["invocationParams"]>
+  ): this["ParsedCallOptions"] {
+    return options;
   }
 
   /**

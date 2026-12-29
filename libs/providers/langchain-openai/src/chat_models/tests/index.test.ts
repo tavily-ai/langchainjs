@@ -5,19 +5,195 @@ import { toJsonSchema } from "@langchain/core/utils/json_schema";
 import { load } from "@langchain/core/load";
 import { tool } from "@langchain/core/tools";
 import { ChatOpenAI } from "../index.js";
+import type { BaseChatOpenAIFields } from "../base.js";
+import { ChatOpenAICompletions } from "../completions.js";
+import { ChatOpenAIResponses } from "../responses.js";
 import { _convertOpenAIResponsesUsageToLangChainUsage } from "../../utils/output.js";
 import {
   isReasoningModel,
   _modelPrefersResponsesAPI,
 } from "../../utils/misc.js";
 import { NewTokenIndices } from "@langchain/core/callbacks/base";
+import PROFILES from "../profiles.js";
+
+const chatOpenAIApis = [
+  {
+    api: "completions",
+    make: (fields: BaseChatOpenAIFields) => new ChatOpenAICompletions(fields),
+  },
+  {
+    api: "responses",
+    make: (fields: BaseChatOpenAIFields) => new ChatOpenAIResponses(fields),
+  },
+];
 
 describe("ChatOpenAI", () => {
   describe("should initialize with correct values", () => {
+    it("forwards and overrides prompt cache options", () => {
+      const chat = new ChatOpenAI({
+        model: "gpt-5.6",
+        promptCacheOptions: { mode: "explicit", ttl: "30m" },
+      });
+
+      expect(chat.invocationParams().prompt_cache_options).toEqual({
+        mode: "explicit",
+        ttl: "30m",
+      });
+      expect(
+        chat.invocationParams({
+          promptCacheOptions: { mode: "implicit" },
+        }).prompt_cache_options
+      ).toEqual({ mode: "implicit" });
+    });
+
+    it.each(chatOpenAIApis)(
+      "gives prompt cache options call > modelKwargs > field precedence ($api)",
+      ({ make }) => {
+        const kwargsOnly = make({
+          model: "gpt-5.6-sol",
+          apiKey: "test",
+          modelKwargs: { prompt_cache_options: { mode: "implicit" } },
+        });
+        expect(kwargsOnly.invocationParams().prompt_cache_options).toEqual({
+          mode: "implicit",
+        });
+        expect(
+          kwargsOnly.invocationParams({
+            promptCacheOptions: { mode: "explicit" },
+          }).prompt_cache_options
+        ).toEqual({ mode: "explicit" });
+
+        const withField = make({
+          model: "gpt-5.6-sol",
+          apiKey: "test",
+          promptCacheOptions: { mode: "explicit" },
+          modelKwargs: { prompt_cache_options: { mode: "implicit" } },
+        });
+        expect(withField.invocationParams().prompt_cache_options).toEqual({
+          mode: "implicit",
+        });
+      }
+    );
+
+    it.each(chatOpenAIApis)(
+      "gives prompt cache key and retention call > modelKwargs > field precedence ($api)",
+      ({ make }) => {
+        const kwargsOnly = make({
+          model: "gpt-4o-mini",
+          apiKey: "test",
+          modelKwargs: {
+            prompt_cache_key: "kwargs-key",
+            prompt_cache_retention: "24h",
+          },
+        });
+        expect(kwargsOnly.invocationParams()).toMatchObject({
+          prompt_cache_key: "kwargs-key",
+          prompt_cache_retention: "24h",
+        });
+        expect(
+          kwargsOnly.invocationParams({
+            promptCacheKey: "call-key",
+            promptCacheRetention: "in-memory",
+          })
+        ).toMatchObject({
+          prompt_cache_key: "call-key",
+          prompt_cache_retention: "in_memory",
+        });
+
+        const withField = make({
+          model: "gpt-4o-mini",
+          apiKey: "test",
+          promptCacheKey: "field-key",
+          promptCacheRetention: "in-memory",
+          modelKwargs: {
+            prompt_cache_key: "kwargs-key",
+            prompt_cache_retention: "24h",
+          },
+        });
+        expect(withField.invocationParams()).toMatchObject({
+          prompt_cache_key: "kwargs-key",
+          prompt_cache_retention: "24h",
+        });
+      }
+    );
+
+    it.each(chatOpenAIApis)(
+      "sends the legacy in-memory retention as in_memory ($api)",
+      ({ make }) => {
+        const model = make({
+          model: "gpt-4o-mini",
+          apiKey: "test",
+          promptCacheRetention: "in-memory",
+        });
+        expect(model.invocationParams().prompt_cache_retention).toBe(
+          "in_memory"
+        );
+        expect(
+          model.invocationParams({ promptCacheRetention: "in-memory" })
+            .prompt_cache_retention
+        ).toBe("in_memory");
+      }
+    );
+
     it("supports string model shorthand", () => {
       const chat = new ChatOpenAI("gpt-4o-mini", { temperature: 0.2 });
       expect(chat.model).toBe("gpt-4o-mini");
       expect(chat.temperature).toBe(0.2);
+    });
+
+    it("uses LangSmith Gateway environment configuration", () => {
+      vi.stubEnv("LANGSMITH_GATEWAY", "true");
+      vi.stubEnv("LANGSMITH_GATEWAY_API_KEY", "gateway-key");
+      vi.stubEnv("OPENAI_API_BASE", "");
+      vi.stubEnv("OPENAI_BASE_URL", "");
+      vi.stubEnv("OPENAI_API_KEY", "provider-key");
+      try {
+        const chat = new ChatOpenAI({ model: "gpt-4o-mini" });
+
+        expect(chat.apiKey).toBe("gateway-key");
+        expect(chat.clientConfig.baseURL).toBe(
+          "https://gateway.smith.langchain.com/openai/v1"
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("prefers an explicit API key over the Gateway key", () => {
+      vi.stubEnv("LANGSMITH_GATEWAY", "true");
+      vi.stubEnv("LANGSMITH_GATEWAY_API_KEY", "gateway-key");
+      vi.stubEnv("OPENAI_API_BASE", "");
+      vi.stubEnv("OPENAI_BASE_URL", "");
+      vi.stubEnv("OPENAI_API_KEY", "provider-key");
+      try {
+        const chat = new ChatOpenAI({
+          model: "gpt-4o-mini",
+          apiKey: "explicit-key",
+        });
+
+        expect(chat.apiKey).toBe("explicit-key");
+        expect(chat.clientConfig.baseURL).toBe(
+          "https://gateway.smith.langchain.com/openai/v1"
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("prefers the OpenAI base URL environment configuration", () => {
+      vi.stubEnv("LANGSMITH_GATEWAY", "true");
+      vi.stubEnv("LANGSMITH_GATEWAY_API_KEY", "gateway-key");
+      vi.stubEnv("OPENAI_API_BASE", "");
+      vi.stubEnv("OPENAI_BASE_URL", "https://openai.example.com/v1");
+      vi.stubEnv("OPENAI_API_KEY", "provider-key");
+      try {
+        const chat = new ChatOpenAI({ model: "gpt-4o-mini" });
+
+        expect(chat.apiKey).toBe("provider-key");
+        expect(chat.clientConfig.baseURL).toBe("https://openai.example.com/v1");
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
 
     it("should handle disableStreaming and streaming properties", () => {
@@ -844,8 +1020,14 @@ describe("ChatOpenAI", () => {
       expect(isReasoningModel("gpt-5.3-codex")).toBe(true);
     });
 
+    it("should return true for gpt-6 family models", () => {
+      expect(isReasoningModel("gpt-6-astra")).toBe(true);
+      expect(isReasoningModel("gpt-6")).toBe(true);
+    });
+
     it("should return false for gpt-5-chat models", () => {
       expect(isReasoningModel("gpt-5-chat-latest")).toBe(false);
+      expect(isReasoningModel("gpt-6-chat-latest")).toBe(false);
     });
 
     it("should return false for non-reasoning models", () => {
@@ -877,6 +1059,17 @@ describe("ChatOpenAI", () => {
       expect(_modelPrefersResponsesAPI("gpt-5.4-pro")).toBe(true);
     });
 
+    it("should return true for gpt-5.5-pro", () => {
+      expect(_modelPrefersResponsesAPI("gpt-5.5-pro")).toBe(true);
+    });
+
+    it("should return true for gpt-5.6 models", () => {
+      expect(_modelPrefersResponsesAPI("gpt-5.6")).toBe(true);
+      expect(_modelPrefersResponsesAPI("gpt-5.6-sol")).toBe(true);
+      expect(_modelPrefersResponsesAPI("gpt-5.6-terra")).toBe(true);
+      expect(_modelPrefersResponsesAPI("gpt-5.6-luna")).toBe(true);
+    });
+
     it("should return true for codex models", () => {
       expect(_modelPrefersResponsesAPI("codex-mini-latest")).toBe(true);
       expect(_modelPrefersResponsesAPI("gpt-5-codex")).toBe(true);
@@ -897,6 +1090,116 @@ describe("ChatOpenAI", () => {
       expect(_modelPrefersResponsesAPI("gpt-5.4")).toBe(false);
       expect(_modelPrefersResponsesAPI("o3")).toBe(false);
       expect(_modelPrefersResponsesAPI("o4-mini")).toBe(false);
+    });
+  });
+
+  describe("explicit useResponsesApi vs model routing", () => {
+    async function routedEndpoint(
+      fields: ConstructorParameters<typeof ChatOpenAI>[0],
+      options?: ChatOpenAI["ParsedCallOptions"]
+    ) {
+      const mockFetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: { message: "mock", type: "invalid_request_error" },
+          }),
+          { status: 400, headers: { "content-type": "application/json" } }
+        )
+      );
+      const model = new ChatOpenAI({
+        apiKey: "test-key",
+        maxRetries: 0,
+        ...fields,
+        configuration: { fetch: mockFetch },
+      });
+      await model.invoke("Hello!", options).catch(() => {});
+      expect(mockFetch).toHaveBeenCalled();
+      const url = String(mockFetch.mock.calls[0][0]);
+      return url.includes("/responses") ? "responses" : "chat/completions";
+    }
+
+    it("routes gpt-5.6 to Responses when useResponsesApi is unset", async () => {
+      expect(await routedEndpoint({ model: "gpt-5.6" })).toBe("responses");
+    });
+
+    it("keeps gpt-5.6 on Chat Completions with useResponsesApi: false", async () => {
+      expect(
+        await routedEndpoint({ model: "gpt-5.6", useResponsesApi: false })
+      ).toBe("chat/completions");
+      expect(
+        await routedEndpoint({ model: "gpt-5.3-codex", useResponsesApi: false })
+      ).toBe("chat/completions");
+    });
+
+    it("honors useResponsesApi: false with the (model, fields) constructor", async () => {
+      const mockFetch = vi
+        .fn<typeof globalThis.fetch>()
+        .mockResolvedValue(new Response("{}", { status: 400 }));
+      const model = new ChatOpenAI("gpt-5.6", {
+        apiKey: "test-key",
+        maxRetries: 0,
+        useResponsesApi: false,
+        configuration: { fetch: mockFetch },
+      });
+      await model.invoke("Hello!").catch(() => {});
+      expect(String(mockFetch.mock.calls[0][0])).toContain("/chat/completions");
+    });
+
+    it("routes to Responses with useResponsesApi: true", async () => {
+      expect(
+        await routedEndpoint({ model: "gpt-4o", useResponsesApi: true })
+      ).toBe("responses");
+    });
+
+    it("leaves models that don't prefer Responses on Chat Completions", async () => {
+      expect(await routedEndpoint({ model: "gpt-4o" })).toBe(
+        "chat/completions"
+      );
+    });
+
+    it("still uses Responses for Responses-only features", async () => {
+      expect(
+        await routedEndpoint(
+          { model: "gpt-5.6", useResponsesApi: false },
+          { tools: [{ type: "web_search_preview" }] }
+        )
+      ).toBe("responses");
+      expect(
+        await routedEndpoint(
+          { model: "gpt-5.6", useResponsesApi: false },
+          { previous_response_id: "resp_123" }
+        )
+      ).toBe("responses");
+    });
+
+    it("reports the Chat Completions profile with useResponsesApi: false", () => {
+      const unset = new ChatOpenAI({ model: "gpt-5.6", apiKey: "test" });
+      const explicit = new ChatOpenAI({
+        model: "gpt-5.6",
+        apiKey: "test",
+        useResponsesApi: false,
+      });
+      const completions = new ChatOpenAICompletions({
+        model: "gpt-5.6",
+        apiKey: "test",
+      });
+      expect(explicit.profile).toEqual(completions.profile);
+      expect(unset.profile).not.toEqual(explicit.profile);
+    });
+
+    it("keeps an explicit false through withConfig", async () => {
+      const mockFetch = vi
+        .fn<typeof globalThis.fetch>()
+        .mockResolvedValue(new Response("{}", { status: 400 }));
+      const model = new ChatOpenAI({
+        model: "gpt-5.6",
+        apiKey: "test-key",
+        maxRetries: 0,
+        useResponsesApi: false,
+        configuration: { fetch: mockFetch },
+      }).withConfig({ tags: ["x"] });
+      await model.invoke("Hello!").catch(() => {});
+      expect(String(mockFetch.mock.calls[0][0])).toContain("/chat/completions");
     });
   });
 
@@ -958,6 +1261,38 @@ describe("ChatOpenAI", () => {
         total_tokens: 0,
         input_token_details: {},
         output_token_details: {},
+      });
+    });
+
+    it("should convert OpenAI Responses usage to LangChain format with cache write tokens", () => {
+      const usage = {
+        input_tokens: 100,
+        output_tokens: 50,
+        total_tokens: 150,
+        input_tokens_details: {
+          cached_tokens: 75,
+          cache_write_tokens: 30,
+          text_tokens: 25,
+        },
+        output_tokens_details: {
+          reasoning_tokens: 10,
+          text_tokens: 40,
+        },
+      };
+
+      const result = _convertOpenAIResponsesUsageToLangChainUsage(usage as any);
+
+      expect(result).toEqual({
+        input_tokens: 100,
+        output_tokens: 50,
+        total_tokens: 150,
+        input_token_details: {
+          cache_read: 75,
+          cache_creation: 30,
+        },
+        output_token_details: {
+          reasoning: 10,
+        },
       });
     });
   });
@@ -1396,6 +1731,40 @@ describe("ChatOpenAI", () => {
       }
     });
 
+    it("should forward explicit reasoning for gpt-6-astra on the Responses API", async () => {
+      const mockFetch = vi.fn<(url: any, options?: any) => Promise<any>>();
+      mockFetch.mockImplementation((url, options) => {
+        mockFetch.mock.calls.push([url, options]);
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({}),
+        });
+      });
+
+      const model = new ChatOpenAI({
+        model: "gpt-6-astra",
+        apiKey: "test-key",
+        useResponsesApi: true,
+        reasoning: { effort: "high", summary: "auto" },
+        configuration: {
+          fetch: mockFetch,
+        },
+        maxRetries: 0,
+      });
+
+      await expect(model.invoke("Test message")).rejects.toThrow();
+
+      expect(mockFetch).toHaveBeenCalled();
+      const [_url, options] = mockFetch.mock.calls[0];
+
+      if (options && options.body) {
+        const body = JSON.parse(options.body);
+        expect(body.reasoning).toEqual({ effort: "high", summary: "auto" });
+      } else {
+        throw new Error("Body not found in request.");
+      }
+    });
+
     it("should not apply reasoningEffort for non-reasoning models", async () => {
       const mockFetch = vi.fn<(url: any, options?: any) => Promise<any>>();
       mockFetch.mockImplementation((url, options) => {
@@ -1680,4 +2049,453 @@ describe("ChatOpenAI", () => {
       expect(result.text).toEqual("Foo bar");
     });
   });
+
+  describe("withStructuredOutput streaming with malformed structured output (#10894)", () => {
+    // Helper: builds a Response that streams a single response.completed event
+    // whose output_text contains the given JSON text. The mock targets the
+    // Responses API surface, which is where #10894 was reported.
+    const buildMalformedStream = (outputText: string) => {
+      const mockResponseDefaults = {
+        object: "response",
+        background: false,
+        created_at: Math.floor(Date.now() / 1000),
+        completed_at: Math.floor(Date.now() / 1000),
+        error: null,
+        frequency_penalty: 0.0,
+        incomplete_details: null,
+        instructions: null,
+        max_output_tokens: null,
+        max_tool_calls: null,
+        output: [],
+        parallel_tool_calls: true,
+        presence_penalty: 0.0,
+        previous_response_id: null,
+        prompt_cache_key: null,
+        prompt_cache_retention: null,
+        reasoning: { effort: null, summary: null },
+        safety_identifier: null,
+        service_tier: "auto",
+        store: true,
+        temperature: 1.0,
+        text: {
+          format: {
+            type: "json_schema" as const,
+            name: "Plan",
+            strict: true,
+            schema: {
+              type: "object",
+              additionalProperties: false,
+              required: ["status", "plan"],
+              properties: {
+                status: { type: "string" },
+                plan: {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["steps"],
+                  properties: {
+                    steps: { type: "array", items: { type: "string" } },
+                  },
+                },
+              },
+            },
+          },
+          verbosity: "medium",
+        },
+        tool_choice: "auto",
+        tools: [],
+        top_logprobs: 0,
+        top_p: 1.0,
+        truncation: "disabled",
+        usage: {
+          input_tokens: 10,
+          input_tokens_details: { cached_tokens: 0 },
+          output_tokens: 12,
+          output_tokens_details: { reasoning_tokens: 0 },
+          total_tokens: 22,
+        },
+        user: null,
+        metadata: {},
+      };
+
+      const events = [
+        {
+          type: "response.created",
+          response: {
+            ...mockResponseDefaults,
+            id: "resp_10894",
+            status: "in_progress",
+          },
+          sequence_number: 0,
+        },
+        {
+          type: "response.completed",
+          response: {
+            ...mockResponseDefaults,
+            id: "resp_10894",
+            status: "completed",
+            output: [
+              {
+                id: "msg_10894",
+                type: "message",
+                status: "completed",
+                role: "assistant",
+                content: [
+                  {
+                    type: "output_text",
+                    annotations: [],
+                    logprobs: [],
+                    text: outputText,
+                  },
+                ],
+              },
+            ],
+          },
+          sequence_number: 1,
+        },
+      ]
+        .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n`)
+        .join("\n");
+
+      const mockFetch =
+        vi.fn<(url: string | URL | Request, options?: any) => Promise<any>>();
+      mockFetch.mockImplementation(() =>
+        Promise.resolve(
+          new Response(`${events}\n`, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          })
+        )
+      );
+      return mockFetch;
+    };
+
+    // Trailing non-whitespace token after a valid JSON object: matches the
+    // production failure mode reported in the issue (extra tokens emitted by
+    // gpt-5-mini on service_tier: "auto"). JSON.parse rejects this with
+    // 'Unexpected non-whitespace character after JSON at position N'.
+    const malformed = '{"status":"ok","plan":{"steps":[]}}x';
+
+    const planSchema = z.object({
+      status: z.string(),
+      plan: z.object({
+        steps: z.array(z.string()),
+      }),
+    });
+
+    it("returns { parsed: null } when invoked with includeRaw: true on a malformed structured response", async () => {
+      const model = new ChatOpenAI({
+        model: "gpt-5-mini",
+        apiKey: "test-key",
+        useResponsesApi: true,
+        streaming: true,
+        configuration: { fetch: buildMalformedStream(malformed) },
+      });
+
+      const structured = model.withStructuredOutput(planSchema, {
+        method: "jsonSchema",
+        includeRaw: true,
+      });
+
+      const result = (await structured.invoke("plan something")) as {
+        raw: unknown;
+        parsed: unknown;
+      };
+
+      // includeRaw fallback path: raw message survives, parsed degrades to
+      // null instead of bubbling a SyntaxError up to the caller.
+      expect(result.parsed).toBeNull();
+      expect(result.raw).toBeDefined();
+    });
+
+    it("throws a typed OutputParserException when invoked with includeRaw: false on a malformed structured response", async () => {
+      const model = new ChatOpenAI({
+        model: "gpt-5-mini",
+        apiKey: "test-key",
+        useResponsesApi: true,
+        streaming: true,
+        configuration: { fetch: buildMalformedStream(malformed) },
+      });
+
+      const structured = model.withStructuredOutput(planSchema, {
+        method: "jsonSchema",
+      });
+
+      // Non-includeRaw path: the StructuredOutputParser fallback throws a
+      // typed OutputParserException (not a raw SyntaxError that would have
+      // killed the stream mid-flight before the converter-level fix). The
+      // caller can catch it normally and retry.
+      await expect(structured.invoke("plan something")).rejects.toThrow(
+        /Failed to parse/i
+      );
+    });
+
+    it("returns the parsed object when the structured response is well-formed", async () => {
+      // Regression guard: the lambda + altParser combo must still hand back
+      // the parsed result on the happy path.
+      const wellFormed = '{"status":"ok","plan":{"steps":["a","b"]}}';
+      const model = new ChatOpenAI({
+        model: "gpt-5-mini",
+        apiKey: "test-key",
+        useResponsesApi: true,
+        streaming: true,
+        configuration: { fetch: buildMalformedStream(wellFormed) },
+      });
+
+      const structured = model.withStructuredOutput(planSchema, {
+        method: "jsonSchema",
+      });
+
+      const result = await structured.invoke("plan something");
+      expect(result).toEqual({ status: "ok", plan: { steps: ["a", "b"] } });
+    });
+  });
+});
+
+describe("profile.fileMimeTypes", () => {
+  test("ChatOpenAIResponses includes file MIME types", () => {
+    const model = new ChatOpenAIResponses({ model: "gpt-5.5", apiKey: "test" });
+    expect(model.profile.fileMimeTypes).toEqual(
+      PROFILES["gpt-5.5"].fileMimeTypes
+    );
+    expect(model.profile.maxInputTokens).toBe(
+      PROFILES["gpt-5.5"].maxInputTokens
+    );
+  });
+
+  test("ChatOpenAICompletions omits file MIME types", () => {
+    const model = new ChatOpenAICompletions({
+      model: "gpt-5.5",
+      apiKey: "test",
+    });
+    expect(model.profile.fileMimeTypes).toBeUndefined();
+  });
+
+  test("ChatOpenAI omits file MIME types without the Responses API", () => {
+    const model = new ChatOpenAI({ model: "gpt-5.5", apiKey: "test" });
+    const { fileMimeTypes: _fileMimeTypes, ...expectedProfile } =
+      PROFILES["gpt-5.5"];
+    expect(model.profile.fileMimeTypes).toBeUndefined();
+    expect(model.profile).toEqual({
+      ...expectedProfile,
+      midConversationTools: false,
+    });
+  });
+
+  test("ChatOpenAI includes file MIME types with useResponsesApi", () => {
+    const model = new ChatOpenAI({
+      model: "gpt-5.5",
+      apiKey: "test",
+      useResponsesApi: true,
+    });
+    expect(model.profile.fileMimeTypes).toEqual(
+      PROFILES["gpt-5.5"].fileMimeTypes
+    );
+  });
+
+  test("ChatOpenAI includes file MIME types for Responses-preferring models", () => {
+    const model = new ChatOpenAI({ model: "gpt-5.2-pro", apiKey: "test" });
+    expect(model.profile.fileMimeTypes).toEqual(
+      PROFILES["gpt-5.2-pro"].fileMimeTypes
+    );
+  });
+
+  // "o3" is a valid bare JS identifier, so the generated profiles.ts emits its
+  // key unquoted (`o3: {`) unlike most model names — a shape worth covering
+  // directly since it has tripped up tooling before.
+  test("ChatOpenAIResponses includes file MIME types for o3", () => {
+    const chatModel = new ChatOpenAIResponses({ model: "o3", apiKey: "test" });
+    expect(chatModel.profile.fileMimeTypes).toEqual(PROFILES.o3.fileMimeTypes);
+    expect(chatModel.profile.fileMimeTypes).toBeDefined();
+  });
+
+  test("omits file MIME types for models without file inputs", () => {
+    const model = new ChatOpenAIResponses({
+      model: "gpt-3.5-turbo",
+      apiKey: "test",
+    });
+    expect(model.profile.fileMimeTypes).toBeUndefined();
+  });
+
+  test("omits file MIME types for unknown models", () => {
+    const model = new ChatOpenAIResponses({
+      model: "not-a-real-model",
+      apiKey: "test",
+    });
+    expect(model.profile).toEqual({});
+  });
+
+  test("does not mutate the shared profile registry", () => {
+    // Completions strips fileMimeTypes from the instance's own profile...
+    const model = new ChatOpenAICompletions({
+      model: "gpt-5.5",
+      apiKey: "test",
+    });
+    expect(model.profile.fileMimeTypes).toBeUndefined();
+    // ...but the shared static table still has it, proving nothing was
+    // deleted in place.
+    expect(PROFILES["gpt-5.5"].fileMimeTypes).toBeDefined();
+  });
+});
+
+describe("profile.midConversationTools", () => {
+  test("ChatOpenAIResponses keeps mid-conversation support", () => {
+    const model = new ChatOpenAIResponses({ model: "gpt-5.5", apiKey: "test" });
+    expect(model.profile.midConversationSystemMessages).toBe(true);
+    expect(model.profile.midConversationTools).toBe(true);
+  });
+
+  test("ChatOpenAICompletions turns off mid-conversation tools", () => {
+    const model = new ChatOpenAICompletions({
+      model: "gpt-5.5",
+      apiKey: "test",
+    });
+    expect(model.profile.midConversationSystemMessages).toBe(true);
+    expect(model.profile.midConversationTools).toBe(false);
+  });
+
+  test("ChatOpenAI turns off mid-conversation tools without the Responses API", () => {
+    const model = new ChatOpenAI({ model: "gpt-5.5", apiKey: "test" });
+    expect(model.profile.midConversationTools).toBe(false);
+  });
+
+  test("ChatOpenAI keeps mid-conversation tools with useResponsesApi", () => {
+    const model = new ChatOpenAI({
+      model: "gpt-5.5",
+      apiKey: "test",
+      useResponsesApi: true,
+    });
+    expect(model.profile.midConversationTools).toBe(true);
+  });
+
+  test("ChatOpenAI keeps mid-conversation tools for Responses-preferring models", () => {
+    const model = new ChatOpenAI({ model: "gpt-5.2-pro", apiKey: "test" });
+    expect(model.profile.midConversationTools).toBe(true);
+  });
+
+  test("leaves models without the capability unset", () => {
+    const model = new ChatOpenAICompletions({
+      model: "gpt-4o",
+      apiKey: "test",
+    });
+    expect(model.profile.midConversationTools).toBeUndefined();
+  });
+
+  test("does not mutate the shared profile registry", () => {
+    const model = new ChatOpenAICompletions({
+      model: "gpt-5.5",
+      apiKey: "test",
+    });
+    expect(model.profile.midConversationTools).toBe(false);
+    expect(PROFILES["gpt-5.5"].midConversationTools).toBe(true);
+  });
+});
+
+describe("per-call maxTokens", () => {
+  const apis = [
+    {
+      api: "Completions",
+      model: "gpt-4o-mini",
+      useResponsesApi: false,
+      key: "max_tokens",
+    },
+    {
+      api: "Completions with a reasoning model",
+      model: "o3-mini",
+      useResponsesApi: false,
+      key: "max_completion_tokens",
+    },
+    {
+      api: "Responses",
+      model: "gpt-4o-mini",
+      useResponsesApi: true,
+      key: "max_output_tokens",
+    },
+  ];
+
+  function makeMockedModel(
+    fields: { model: string; useResponsesApi: boolean },
+    maxTokens?: number
+  ) {
+    const mockFetch = vi.fn<(url: any, options?: any) => Promise<any>>();
+    // The mocked response is not a valid completion, so calls reject after
+    // the request is sent; only the request body matters here.
+    mockFetch.mockResolvedValue({ ok: true, json: async () => ({}) });
+    const model = new ChatOpenAI({
+      ...fields,
+      maxTokens,
+      apiKey: "test-key",
+      configuration: { fetch: mockFetch },
+      maxRetries: 0,
+    });
+    return { model, mockFetch };
+  }
+
+  function sentBody(mockFetch: ReturnType<typeof vi.fn>) {
+    expect(mockFetch).toHaveBeenCalled();
+    const [, init] = mockFetch.mock.calls[0];
+    return JSON.parse(init.body);
+  }
+
+  it.each(apis)(
+    "sends the model's maxTokens when no call sets one ($api)",
+    async ({ api: _api, key, ...fields }) => {
+      const { model, mockFetch } = makeMockedModel(fields, 1000);
+      await expect(model.invoke("hi")).rejects.toThrow();
+      expect(sentBody(mockFetch)[key]).toBe(1000);
+    }
+  );
+
+  it.each(apis)(
+    "omits the limit when neither the model nor the call sets one ($api)",
+    async ({ api: _api, key, ...fields }) => {
+      const { model, mockFetch } = makeMockedModel(fields);
+      await expect(model.invoke("hi")).rejects.toThrow();
+      expect(sentBody(mockFetch)).not.toHaveProperty(key);
+    }
+  );
+
+  it.each(apis)(
+    "sends the maxTokens passed to invoke ($api)",
+    async ({ api: _api, key, ...fields }) => {
+      const { model, mockFetch } = makeMockedModel(fields, 1000);
+      await expect(model.invoke("hi", { maxTokens: 100 })).rejects.toThrow();
+      expect(sentBody(mockFetch)[key]).toBe(100);
+    }
+  );
+
+  it.each(apis)(
+    "sends the maxTokens bound with withConfig ($api)",
+    async ({ api: _api, key, ...fields }) => {
+      const { model, mockFetch } = makeMockedModel(fields, 1000);
+      await expect(
+        model.withConfig({ maxTokens: 200 }).invoke("hi")
+      ).rejects.toThrow();
+      expect(sentBody(mockFetch)[key]).toBe(200);
+    }
+  );
+
+  it.each(apis)(
+    "sends the maxTokens bound with bindTools ($api)",
+    async ({ api: _api, key, ...fields }) => {
+      const { model, mockFetch } = makeMockedModel(fields, 1000);
+      const weather = tool(async () => "sunny", {
+        name: "get_weather",
+        description: "Get the weather",
+        schema: z.object({ city: z.string() }),
+      });
+      await expect(
+        model.bindTools([weather], { maxTokens: 300 }).invoke("hi")
+      ).rejects.toThrow();
+      expect(sentBody(mockFetch)[key]).toBe(300);
+    }
+  );
+
+  it.each(apis)(
+    "omits the limit when the call passes -1 ($api)",
+    async ({ api: _api, key, ...fields }) => {
+      const { model, mockFetch } = makeMockedModel(fields, 1000);
+      await expect(model.invoke("hi", { maxTokens: -1 })).rejects.toThrow();
+      expect(sentBody(mockFetch)).not.toHaveProperty(key);
+    }
+  );
 });

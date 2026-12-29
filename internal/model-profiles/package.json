@@ -5,20 +5,20 @@
   "type": "module",
   "scripts": {
     "make": "tsx src/cli.ts",
+    "refresh": "tsx src/refresh-cli.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },
   "dependencies": {
     "@iarna/toml": "^2.2.5",
     "@langchain/core": "workspace:^",
-    "commander": "^14.0.3",
-    "typescript": "^5.9.3",
-    "zod": "^4.1.12"
+    "commander": "^15.0.0",
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/iarna__toml": "^2.0.5",
-    "@types/node": "^25.5.0",
-    "tsx": "^4.21.0",
-    "vitest": "^4.1.2"
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "vitest": "^5.1.2"
   }
 }

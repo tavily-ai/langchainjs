@@ -33,6 +33,39 @@ import { type StructuredToolInterface } from "@langchain/core/tools";
 import { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager";
 import { ChatResult } from "@langchain/core/outputs";
 import { ModelProfile } from "@langchain/core/language_models/profile";
+import { ChatModelStream } from "@langchain/core/language_models/stream";
+import {
+  DEFAULT_LANGSMITH_GATEWAY,
+  resolveLangSmithGatewayConfig,
+} from "@langchain/core/utils/gateway";
+import { getEnvironmentVariable } from "@langchain/core/utils/env";
+
+function getLangSmithChatModelParams({
+  apiKey,
+  configuration = {},
+}: {
+  apiKey?: unknown;
+  configuration?: { apiKey?: unknown; baseURL?: string };
+}) {
+  const gatewayConfig = resolveLangSmithGatewayConfig({
+    baseURL: configuration.baseURL,
+    providerPath: "v1",
+  });
+
+  return {
+    apiKey:
+      apiKey ??
+      configuration.apiKey ??
+      gatewayConfig.apiKey ??
+      (getEnvironmentVariable("LANGSMITH_GATEWAY_API_KEY") ||
+        getEnvironmentVariable("LANGSMITH_API_KEY")),
+    configuration: {
+      ...configuration,
+      baseURL: gatewayConfig.baseURL ?? `${DEFAULT_LANGSMITH_GATEWAY}/v1`,
+    },
+    useResponsesApi: true,
+  };
+}
 
 // TODO: remove once `EventStreamCallbackHandlerInput` is exposed in core
 interface EventStreamCallbackHandlerInput extends Omit<
@@ -62,6 +95,10 @@ export const MODEL_PROVIDER_CONFIG = {
   azure_openai: {
     package: "@langchain/openai",
     className: "AzureChatOpenAI",
+  },
+  langsmith: {
+    package: "@langchain/openai",
+    className: "ChatOpenAI",
   },
   cohere: {
     package: "@langchain/cohere",
@@ -144,6 +181,17 @@ type ModelProviderConfig = {
   hasCircularDependency?: boolean;
 };
 
+/** A chat model class that `initChatModel` constructs with `{ model, ...params }`. */
+export type ChatModelClass = new (
+  // oxlint-disable-next-line @typescript-eslint/no-explicit-any
+  fields: any
+) => BaseChatModel;
+
+/** Chat model classes keyed by model provider, used in place of the built-in ones. */
+export type ChatModelProviders = Partial<
+  Record<ChatModelProvider | (string & {}), ChatModelClass>
+>;
+
 /**
  * Helper function to get a chat model class by its class name or model provider.
  * @param className The class name (e.g., "ChatOpenAI", "ChatAnthropic")
@@ -207,7 +255,8 @@ async function _initChatModelHelper(
   model: string,
   modelProvider?: string,
   // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-  params: Record<string, any> = {}
+  params: Record<string, any> = {},
+  providers: ChatModelProviders = {}
 ): Promise<BaseChatModel> {
   const modelProviderCopy = modelProvider || _inferModelProvider(model);
   if (!modelProviderCopy) {
@@ -216,23 +265,40 @@ async function _initChatModelHelper(
     );
   }
 
-  const config = MODEL_PROVIDER_CONFIG[
-    modelProviderCopy as keyof typeof MODEL_PROVIDER_CONFIG
-  ] as ModelProviderConfig;
-  if (!config) {
-    const supported = SUPPORTED_PROVIDERS.join(", ");
-    throw new Error(
-      `Unsupported { modelProvider: ${modelProviderCopy} }.\n\nSupported model providers are: ${supported}`
+  const override = Object.hasOwn(providers, modelProviderCopy)
+    ? providers[modelProviderCopy]
+    : undefined;
+  const config = Object.hasOwn(MODEL_PROVIDER_CONFIG, modelProviderCopy)
+    ? (MODEL_PROVIDER_CONFIG[
+        modelProviderCopy as keyof typeof MODEL_PROVIDER_CONFIG
+      ] as ModelProviderConfig)
+    : undefined;
+  const { modelProvider: _unused, ...passedParams } = params;
+  let ProviderClass: ChatModelClass;
+  if (override) {
+    ProviderClass = override;
+  } else {
+    if (!config) {
+      const supported = [
+        ...new Set([...SUPPORTED_PROVIDERS, ...Object.keys(providers)]),
+      ].join(", ");
+      throw new Error(
+        `Unsupported { modelProvider: ${modelProviderCopy} }.\n\nSupported model providers are: ${supported}`
+      );
+    }
+    // Pass modelProviderCopy to use direct lookup and avoid className collision
+    ProviderClass = await getChatModelByClassName(
+      config.className,
+      modelProviderCopy
     );
   }
-
-  const { modelProvider: _unused, ...passedParams } = params;
-  // Pass modelProviderCopy to use direct lookup and avoid className collision
-  const ProviderClass = await getChatModelByClassName(
-    config.className,
-    modelProviderCopy
-  );
-  return new ProviderClass({ model, ...passedParams });
+  return new ProviderClass({
+    model,
+    ...passedParams,
+    ...(modelProviderCopy === "langsmith"
+      ? getLangSmithChatModelParams(passedParams)
+      : {}),
+  });
 }
 
 /**
@@ -279,7 +345,7 @@ interface ConfigurableModelFields extends BaseChatModelParams {
   // oxlint-disable-next-line @typescript-eslint/no-explicit-any
   defaultConfig?: Record<string, any>;
   /**
-   * @default "any"
+   * @default []
    */
   configurableFields?: string[] | "any";
   /**
@@ -297,6 +363,8 @@ interface ConfigurableModelFields extends BaseChatModelParams {
    * the profile will be inferred from the inner model instance.
    */
   profile?: ModelProfile;
+  /** Chat model classes keyed by model provider, used in place of the built-in ones. */
+  providers?: ChatModelProviders;
 }
 
 /**
@@ -319,9 +387,9 @@ export class ConfigurableModel<
   _defaultConfig?: Record<string, any> = {};
 
   /**
-   * @default "any"
+   * @default []
    */
-  _configurableFields: string[] | "any" = "any";
+  _configurableFields: string[] | "any" = [];
 
   /**
    * @default ""
@@ -344,18 +412,14 @@ export class ConfigurableModel<
   /** @internal */
   private _profile?: ModelProfile;
 
+  /** @internal */
+  private _providers: ChatModelProviders;
+
   constructor(fields: ConfigurableModelFields) {
     super(fields);
     this._defaultConfig = fields.defaultConfig ?? {};
 
-    if (fields.configurableFields === "any") {
-      this._configurableFields = "any";
-    } else {
-      this._configurableFields = fields.configurableFields ?? [
-        "model",
-        "modelProvider",
-      ];
-    }
+    this._configurableFields = fields.configurableFields ?? [];
 
     if (fields.configPrefix) {
       this._configPrefix = fields.configPrefix.endsWith("_")
@@ -369,6 +433,8 @@ export class ConfigurableModel<
       fields.queuedMethodOperations ?? this._queuedMethodOperations;
 
     this._profile = fields.profile ?? undefined;
+
+    this._providers = { ...fields.providers };
 
     this.metadata = {
       ...this.metadata,
@@ -393,7 +459,8 @@ export class ConfigurableModel<
     let initializedModel = await _initChatModelHelper(
       params.model,
       params.modelProvider,
-      params
+      params,
+      this._providers
     );
 
     // Apply queued method operations in sequence
@@ -434,6 +501,7 @@ export class ConfigurableModel<
       configurableFields: this._configurableFields,
       configPrefix: this._configPrefix,
       queuedMethodOperations: newQueuedOperations,
+      providers: this._providers,
     });
   }
 
@@ -449,6 +517,7 @@ export class ConfigurableModel<
       configurableFields: this._configurableFields,
       configPrefix: this._configPrefix,
       queuedMethodOperations: newQueuedOperations,
+      providers: this._providers,
     }) as unknown as ReturnType<BaseChatModel["withStructuredOutput"]>;
   };
 
@@ -512,6 +581,7 @@ export class ConfigurableModel<
         : this._configurableFields,
       configPrefix: this._configPrefix,
       queuedMethodOperations: this._queuedMethodOperations,
+      providers: this._providers,
     });
 
     return new RunnableBinding<RunInput, AIMessageChunk, CallOptions>({
@@ -602,14 +672,35 @@ export class ConfigurableModel<
 
   streamEvents(
     input: RunInput,
-    options: Partial<CallOptions> & { version: "v1" | "v2" },
+    options: Partial<CallOptions> & { version: "v2" },
     streamOptions?: Omit<EventStreamCallbackHandlerInput, "autoClose">
   ): IterableReadableStream<StreamEvent>;
 
   streamEvents(
     input: RunInput,
     options: Partial<CallOptions> & {
-      version: "v1" | "v2";
+      version: "v2";
+      encoding: "text/event-stream";
+    },
+    streamOptions?: Omit<EventStreamCallbackHandlerInput, "autoClose">
+  ): IterableReadableStream<Uint8Array>;
+
+  /**
+   * @deprecated Use version "v2" or `.stream()` instead.
+   */
+  streamEvents(
+    input: RunInput,
+    options: Partial<CallOptions> & { version: "v1" },
+    streamOptions?: Omit<EventStreamCallbackHandlerInput, "autoClose">
+  ): IterableReadableStream<StreamEvent>;
+
+  /**
+   * @deprecated Use version "v2" or `.stream()` instead.
+   */
+  streamEvents(
+    input: RunInput,
+    options: Partial<CallOptions> & {
+      version: "v1";
       encoding: "text/event-stream";
     },
     streamOptions?: Omit<EventStreamCallbackHandlerInput, "autoClose">
@@ -617,23 +708,83 @@ export class ConfigurableModel<
 
   streamEvents(
     input: RunInput,
-    options: Partial<CallOptions> & {
-      version: "v1" | "v2";
+    options?: Partial<CallOptions>
+  ): ChatModelStream;
+
+  streamEvents(
+    input: RunInput,
+    options?: Partial<CallOptions> & {
+      version?: "v1" | "v2";
       encoding?: "text/event-stream" | undefined;
     },
     streamOptions?: Omit<EventStreamCallbackHandlerInput, "autoClose">
-  ): IterableReadableStream<StreamEvent | Uint8Array> {
+  ): ChatModelStream | IterableReadableStream<StreamEvent | Uint8Array> {
+    if (options?.version === "v1" || options?.version === "v2") {
+      const outerThis = this;
+      const tracingCallOptions = options;
+      async function* wrappedGenerator() {
+        const model = await outerThis._getModelInstance(tracingCallOptions);
+        const config = ensureConfig(tracingCallOptions);
+        const tracingOptions = {
+          ...config,
+          version: tracingCallOptions.version,
+          ...(tracingCallOptions.encoding !== undefined
+            ? { encoding: tracingCallOptions.encoding }
+            : {}),
+        };
+        let eventStream: IterableReadableStream<StreamEvent | Uint8Array>;
+        if (
+          tracingCallOptions.version === "v1" &&
+          tracingCallOptions.encoding === "text/event-stream"
+        ) {
+          eventStream = model.streamEvents(
+            input,
+            tracingOptions as Partial<CallOptions> & {
+              version: "v1";
+              encoding: "text/event-stream";
+            },
+            streamOptions
+          );
+        } else if (tracingCallOptions.version === "v1") {
+          eventStream = model.streamEvents(
+            input,
+            tracingOptions as Partial<CallOptions> & { version: "v1" },
+            streamOptions
+          );
+        } else if (
+          tracingCallOptions.version === "v2" &&
+          tracingCallOptions.encoding === "text/event-stream"
+        ) {
+          eventStream = model.streamEvents(
+            input,
+            tracingOptions as Partial<CallOptions> & {
+              version: "v2";
+              encoding: "text/event-stream";
+            },
+            streamOptions
+          );
+        } else {
+          eventStream = model.streamEvents(
+            input,
+            tracingOptions as Partial<CallOptions> & { version: "v2" },
+            streamOptions
+          );
+        }
+
+        for await (const chunk of eventStream) {
+          yield chunk;
+        }
+      }
+      return IterableReadableStream.fromAsyncGenerator(wrappedGenerator());
+    }
+
     const outerThis = this;
-    async function* wrappedGenerator() {
+    async function* deferredEvents() {
       const model = await outerThis._getModelInstance(options);
       const config = ensureConfig(options);
-      const eventStream = model.streamEvents(input, config, streamOptions);
-
-      for await (const chunk of eventStream) {
-        yield chunk;
-      }
+      yield* model.streamEvents(input, config);
     }
-    return IterableReadableStream.fromAsyncGenerator(wrappedGenerator());
+    return new ChatModelStream(deferredEvents());
   }
 
   /**
@@ -672,6 +823,7 @@ export interface InitChatModelFields extends Partial<Record<string, any>> {
   modelProvider?: string;
   configurableFields?: string[] | "any";
   configPrefix?: string;
+  providers?: ChatModelProviders;
 }
 
 export type ConfigurableFields = "any" | string[];
@@ -687,6 +839,7 @@ export async function initChatModel<
     modelProvider?: string;
     configurableFields?: never;
     configPrefix?: string;
+    providers?: ChatModelProviders;
   }
 ): Promise<ConfigurableModel<RunInput, CallOptions>>;
 
@@ -702,6 +855,7 @@ export async function initChatModel<
     configurableFields?: never;
     configPrefix?: string;
     profile?: ModelProfile;
+    providers?: ChatModelProviders;
   }
 ): Promise<ConfigurableModel<RunInput, CallOptions>>;
 
@@ -717,6 +871,7 @@ export async function initChatModel<
     configurableFields?: ConfigurableFields;
     configPrefix?: string;
     profile?: ModelProfile;
+    providers?: ChatModelProviders;
   }
 ): Promise<ConfigurableModel<RunInput, CallOptions>>;
 
@@ -739,6 +894,7 @@ export async function initChatModel<
  * @param {Object} [fields] - Additional configuration options.
  * @param {string} [fields.modelProvider] - The model provider. Supported values include:
  *   - openai (@langchain/openai)
+ *   - langsmith (@langchain/openai, via the [LangSmith LLM Gateway](https://docs.langchain.com/langsmith/llm-gateway))
  *   - anthropic (@langchain/anthropic)
  *   - azure_openai (@langchain/openai)
  *   - google-vertexai (@langchain/google-vertexai)
@@ -762,6 +918,8 @@ export async function initChatModel<
  * @param {string} [fields.configPrefix] - Prefix for configurable fields at runtime.
  * @param {ModelProfile} [fields.profile] - Overrides the profiling information for the model. If not provided,
  *   the profile will be inferred from the inner model instance.
+ * @param {ChatModelProviders} [fields.providers] - Chat model classes keyed by model provider, used in place of
+ *   the built-in ones. A key that isn't a built-in provider adds a new provider prefix.
  * @param {Record<string, any>} [fields.params] - Additional keyword args to pass to the ChatModel constructor.
  * @returns {Promise<ConfigurableModel<RunInput, CallOptions>>} A class which extends BaseChatModel.
  * @throws {Error} If modelProvider cannot be inferred or isn't supported.
@@ -793,7 +951,6 @@ export async function initChatModel<
  * import { initChatModel } from "langchain/chat_models/universal";
  *
  * const configurableModel = await initChatModel(undefined, {
- *   temperature: 0,
  *   configurableFields: ["model", "apiKey"],
  * });
  *
@@ -805,7 +962,7 @@ export async function initChatModel<
  *
  * const claudeResult = await configurableModel.invoke("what's your name", {
  *   configurable: {
- *     model: "claude-sonnet-4-5-20250929",
+ *     model: "claude-sonnet-5-5",
  *   },
  * });
  * ```
@@ -834,7 +991,7 @@ export async function initChatModel<
  *   "what's your name",
  *   {
  *     configurable: {
- *       foo_model: "claude-sonnet-4-5-20250929",
+ *       foo_model: "claude-sonnet-4-6",
  *       foo_modelProvider: "anthropic",
  *       foo_temperature: 0.6,
  *       foo_apiKey: process.env.ANTHROPIC_API_KEY,
@@ -887,7 +1044,6 @@ export async function initChatModel<
  *
  * const configurableModel = await initChatModel("gpt-4", {
  *   configurableFields: ["model", "modelProvider", "apiKey"],
- *   temperature: 0,
  * });
  *
  * const configurableModelWithTools = configurableModel.bindTools([
@@ -908,7 +1064,7 @@ export async function initChatModel<
  *   "Which city is hotter today and which is bigger: LA or NY?",
  *   {
  *     configurable: {
- *       model: "claude-sonnet-4-5-20250929",
+ *       model: "claude-sonnet-5-5",
  *       apiKey: process.env.ANTHROPIC_API_KEY,
  *     },
  *   }
@@ -924,6 +1080,18 @@ export async function initChatModel<
  *     maxInputTokens: 100000,
  *   },
  * });
+ * ```
+ *
+ * @example Use a different class for a model provider
+ * ```typescript
+ * import { initChatModel } from "langchain/chat_models/universal";
+ * import { ChatGoogle } from "@langchain/google/node";
+ *
+ * const model = await initChatModel("google-vertexai:gemini-2.5-flash", {
+ *   providers: { "google-vertexai": ChatGoogle },
+ *   platformType: "gcp",
+ * });
+ * ```
  *
  * @description
  * This function initializes a ChatModel based on the provided model name and provider.
@@ -958,21 +1126,31 @@ export async function initChatModel<
     configurableFields?: string[] | "any";
     configPrefix?: string;
     profile?: ModelProfile;
+    providers?: ChatModelProviders;
   }
 ): Promise<ConfigurableModel<RunInput, CallOptions>> {
-  // oxlint-disable-next-line prefer-const
-  let { configurableFields, configPrefix, modelProvider, profile, ...params } =
-    {
-      configPrefix: "",
-      ...(fields ?? {}),
-    };
+  const {
+    configurableFields,
+    configPrefix,
+    modelProvider: modelProviderField,
+    profile,
+    providers,
+    ...params
+  } = {
+    configPrefix: "",
+    ...(fields ?? {}),
+  };
+  let modelProvider = modelProviderField;
   if (modelProvider === undefined && model?.includes(":")) {
     const [provider, ...remainingParts] = model.split(":");
     const modelComponents =
       remainingParts.length === 0
         ? [provider]
         : [provider, remainingParts.join(":")];
-    if (SUPPORTED_PROVIDERS.includes(modelComponents[0] as ChatModelProvider)) {
+    if (
+      SUPPORTED_PROVIDERS.includes(modelComponents[0] as ChatModelProvider) ||
+      (providers && Object.hasOwn(providers, modelComponents[0]))
+    ) {
       // oxlint-disable-next-line no-param-reassign
       [modelProvider, model] = modelComponents;
     }
@@ -1006,6 +1184,7 @@ export async function initChatModel<
       },
       configPrefix,
       profile,
+      providers,
     });
   } else {
     if (model) {
@@ -1019,6 +1198,7 @@ export async function initChatModel<
       configPrefix,
       configurableFields: configurableFieldsCopy,
       profile,
+      providers,
     });
   }
 

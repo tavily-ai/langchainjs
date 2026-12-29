@@ -171,7 +171,7 @@ export interface ChatXAIInput extends BaseChatModelParams {
   apiKey?: string;
   /**
    * The name of the model to use.
-   * @default "grok-3-fast"
+   * @default "grok-4.7"
    */
   model?: string;
   /**
@@ -207,7 +207,7 @@ export interface ChatXAIInput extends BaseChatModelParams {
    * @example
    * ```typescript
    * const llm = new ChatXAI({
-   *   model: "grok-3-fast",
+   *   model: "grok-4.7",
    *   searchParameters: {
    *     mode: "auto",
    *     max_search_results: 5,
@@ -268,7 +268,7 @@ export interface ChatXAIInput extends BaseChatModelParams {
  * import { ChatXAI } from '@langchain/xai';
  *
  * const llm = new ChatXAI({
- *   model: "grok-3-fast",
+ *   model: "grok-4.7",
  *   temperature: 0,
  *   // other params...
  * });
@@ -462,7 +462,7 @@ export interface ChatXAIInput extends BaseChatModelParams {
  * import { z } from 'zod';
  *
  * const llmForToolCalling = new ChatXAI({
- *   model: "grok-3-fast",
+ *   model: "grok-4.7",
  *   temperature: 0,
  *   // other params...
  * });
@@ -559,7 +559,7 @@ export interface ChatXAIInput extends BaseChatModelParams {
  * ```typescript
  * // Method 1: Using the built-in live_search tool
  * const llm = new ChatXAI({
- *   model: "grok-3-fast",
+ *   model: "grok-4.7",
  *   temperature: 0,
  * });
  *
@@ -572,7 +572,7 @@ export interface ChatXAIInput extends BaseChatModelParams {
  * ```typescript
  * // Method 2: Using searchParameters for more control
  * const llm = new ChatXAI({
- *   model: "grok-3-fast",
+ *   model: "grok-4.7",
  *   searchParameters: {
  *     mode: "auto", // "auto" | "on" | "off"
  *     max_search_results: 5,
@@ -643,7 +643,7 @@ export class ChatXAI extends ChatOpenAICompletions<ChatXAICallOptions> {
 
     super({
       ...fields,
-      model: fields?.model || "grok-3-fast",
+      model: fields?.model || "grok-4.7",
       apiKey,
       configuration: {
         baseURL: fields?.baseURL ?? "https://api.x.ai/v1",
@@ -856,25 +856,6 @@ export class ChatXAI extends ChatOpenAICompletions<ChatXAICallOptions> {
     return messageChunk;
   }
 
-  protected override _convertCompletionsMessageToBaseMessage(
-    message: OpenAIClient.ChatCompletionMessage & {
-      reasoning_content?: string;
-    },
-    rawResponse: OpenAIClient.ChatCompletion
-  ): AIMessageChunk {
-    const langChainMessage = super._convertCompletionsMessageToBaseMessage(
-      message,
-      rawResponse
-    ) as AIMessageChunk;
-
-    // Cast additional_kwargs to xAI-specific type and add reasoning_content
-    const additionalKwargs =
-      langChainMessage.additional_kwargs as XAIAdditionalKwargs;
-    additionalKwargs.reasoning_content = message.reasoning_content;
-
-    return langChainMessage;
-  }
-
   /**
    * Return profiling information for the model.
    *
@@ -886,13 +867,17 @@ export class ChatXAI extends ChatOpenAICompletions<ChatXAICallOptions> {
    *
    * @example
    * ```typescript
-   * const model = new ChatXAI({ model: "grok-3-fast" });
+   * const model = new ChatXAI({ model: "grok-4.7" });
    * const profile = model.profile;
-   * console.log(profile.maxInputTokens); // 128000
+   * console.log(profile.maxInputTokens); // 500000
    * console.log(profile.imageInputs); // true
    * ```
    */
   get profile(): ModelProfile {
     return PROFILES[this.model] ?? {};
+  }
+
+  protected override get streamEventProvider(): string {
+    return "xai";
   }
 }

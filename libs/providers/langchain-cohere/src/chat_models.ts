@@ -1,6 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { Cohere, CohereClient } from "cohere-ai";
-import { ToolResult } from "cohere-ai/api/index.js";
 import {
   AIMessage,
   type BaseMessage,
@@ -14,6 +13,9 @@ import {
 } from "@langchain/core/language_models/base";
 import { isLangChainTool } from "@langchain/core/utils/function_calling";
 import { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager";
+import type { ChatModelStreamEvent } from "@langchain/core/language_models/event";
+import { convertCohereStream } from "./utils/stream_events.js";
+import { getFinishReasonMetadata } from "./utils/finish_reason.js";
 import {
   BaseChatModel,
   BaseChatModelCallOptions,
@@ -33,7 +35,7 @@ import {
   ToolCallChunk,
   ToolMessage,
 } from "@langchain/core/messages/tool";
-import * as uuid from "uuid";
+import * as uuid from "@langchain/core/utils/uuid";
 import { Runnable } from "@langchain/core/runnables";
 import { isInteropZodSchema } from "@langchain/core/utils/types";
 import { toJsonSchema } from "@langchain/core/utils/json_schema";
@@ -133,7 +135,7 @@ function convertToDocuments(
 
 function convertMessageToCohereMessage(
   message: BaseMessage,
-  toolResults: ToolResult[]
+  toolResults: Cohere.ToolResult[]
 ): Cohere.Message {
   const getRole = (role: MessageType) => {
     switch (role) {
@@ -1118,6 +1120,10 @@ export class ChatCohere<
           content: response.text,
           additional_kwargs: generationInfo,
           tool_calls: toolCalls,
+          response_metadata: getFinishReasonMetadata(
+            response.finishReason,
+            toolCalls.length > 0
+          ),
           usage_metadata: {
             input_tokens: tokenUsage.promptTokens ?? 0,
             output_tokens: tokenUsage.completionTokens ?? 0,
@@ -1131,6 +1137,33 @@ export class ChatCohere<
       generations,
       llmOutput: { estimatedTokenUsage: tokenUsage },
     };
+  }
+
+  async *_streamChatModelEvents(
+    messages: BaseMessage[],
+    options: this["ParsedCallOptions"],
+    _runManager?: CallbackManagerForLLMRun
+  ): AsyncGenerator<ChatModelStreamEvent> {
+    const request = this._getChatRequest(messages, options);
+    const stream = await this.caller.callWithOptions(
+      { signal: options.signal },
+      async () => this.client.chatStream(request)
+    );
+    const shouldStreamUsage = this.streamUsage ?? options.streamUsage ?? true;
+    const abortableStream = async function* (
+      source: AsyncIterable<Cohere.StreamedChatResponse>,
+      signal?: AbortSignal
+    ) {
+      for await (const chunk of source) {
+        if (signal?.aborted) {
+          return;
+        }
+        yield chunk;
+      }
+    };
+    yield* convertCohereStream(abortableStream(stream, options.signal), {
+      streamUsage: shouldStreamUsage,
+    });
   }
 
   async *_streamResponseChunks(
@@ -1220,6 +1253,10 @@ export class ChatCohere<
             additional_kwargs: {
               eventType: "stream-end",
             },
+            response_metadata: getFinishReasonMetadata(
+              chunk.finishReason ?? chunk.response.finishReason,
+              toolCallChunks.length > 0
+            ),
             tool_call_chunks: toolCallChunks,
             usage_metadata: {
               input_tokens,

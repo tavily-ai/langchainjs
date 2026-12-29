@@ -1,5 +1,7 @@
 /* oxlint-disable no-instanceof/no-instanceof */
+import type { AIMessage } from "@langchain/core/messages";
 import type { ToolCall } from "@langchain/core/messages/tool";
+import { ModelRefusalError } from "@langchain/core/errors";
 import { isGraphBubbleUp } from "@langchain/langgraph";
 
 export class MultipleToolsBoundError extends Error {
@@ -37,7 +39,12 @@ export class StructuredOutputParsingError extends Error {
 
   public readonly errors: string[];
 
-  constructor(toolName: string, errors: string[]) {
+  /**
+   * The model response that failed to parse, when available.
+   */
+  public readonly aiMessage?: AIMessage;
+
+  constructor(toolName: string, errors: string[], aiMessage?: AIMessage) {
     super(
       `Failed to parse structured output for tool '${toolName}':${errors
         .map((e) => `\n  - ${e}`)
@@ -45,6 +52,7 @@ export class StructuredOutputParsingError extends Error {
     );
     this.toolName = toolName;
     this.errors = errors;
+    this.aiMessage = aiMessage;
   }
 }
 
@@ -52,6 +60,8 @@ export class StructuredOutputParsingError extends Error {
  * Raised when a tool call is throwing an error.
  */
 export class ToolInvocationError extends Error {
+  readonly "~brand" = "ToolInvocationError";
+
   public readonly toolCall: ToolCall;
 
   public readonly toolError: Error;
@@ -67,6 +77,23 @@ export class ToolInvocationError extends Error {
     this.toolCall = toolCall;
     this.toolError = error;
   }
+
+  /**
+   * Check if the error is a ToolInvocationError.
+   * @param error - The error to check
+   * @returns Whether the error is a ToolInvocationError
+   */
+  static isInstance(error: unknown): error is ToolInvocationError {
+    return (
+      error instanceof Error &&
+      "~brand" in error &&
+      error["~brand"] === "ToolInvocationError"
+    );
+  }
+
+  static [Symbol.hasInstance](obj: unknown) {
+    return this.isInstance(obj);
+  }
 }
 
 /**
@@ -76,7 +103,7 @@ export class ToolInvocationError extends Error {
  * to ensure that GraphBubbleUp errors (like GraphInterrupt) are never wrapped.
  */
 export class MiddlewareError extends Error {
-  static readonly "~brand" = "MiddlewareError";
+  readonly "~brand" = "MiddlewareError";
 
   private constructor(error: unknown, middlewareName: string) {
     const errorMessage = error instanceof Error ? error.message : String(error);
@@ -93,16 +120,22 @@ export class MiddlewareError extends Error {
 
   /**
    * Wrap an error in a MiddlewareError, unless it's a GraphBubbleUp error
-   * (like GraphInterrupt) which should propagate unchanged.
+   * (like GraphInterrupt) or a {@link ModelRefusalError}, which propagate unchanged.
    *
    * @param error - The error to wrap
    * @param middlewareName - The name of the middleware that threw the error
-   * @returns The original error if it's a GraphBubbleUp, otherwise a new MiddlewareError
+   * @returns The original error if it's a GraphBubbleUp or a ModelRefusalError,
+   * otherwise a new MiddlewareError
    */
   static wrap(error: unknown, middlewareName: string): Error {
     // Don't wrap GraphBubbleUp errors (GraphInterrupt, NodeInterrupt, etc.)
     // These are control flow mechanisms that need to bubble up unchanged
     if (isGraphBubbleUp(error)) {
+      return error;
+    }
+    // Pass through so callers can catch it by type and retry middleware sees
+    // its non-retryable flag.
+    if (ModelRefusalError.isInstance(error)) {
       return error;
     }
     return new MiddlewareError(error, middlewareName);
@@ -119,5 +152,9 @@ export class MiddlewareError extends Error {
       "~brand" in error &&
       error["~brand"] === "MiddlewareError"
     );
+  }
+
+  static [Symbol.hasInstance](obj: unknown) {
+    return this.isInstance(obj);
   }
 }

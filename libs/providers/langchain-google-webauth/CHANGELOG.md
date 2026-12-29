@@ -1,5 +1,133 @@
 # @langchain/google-webauth
 
+## 2.3.12
+
+### Patch Changes
+
+- Updated dependencies [[`881c362`](https://github.com/langchain-ai/langchainjs/commit/881c362af7124eecb46c414ea9587c0e894f22f2)]:
+  - @langchain/google-common@2.3.12
+
+## 2.3.11
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @langchain/google-common@2.3.11
+
+## 2.3.10
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @langchain/google-common@2.3.10
+
+## 2.3.9
+
+### Patch Changes
+
+- Updated dependencies [[`50dd27d`](https://github.com/langchain-ai/langchainjs/commit/50dd27d0f3788a97b122a63f5118484421dea9a6), [`425cf17`](https://github.com/langchain-ai/langchainjs/commit/425cf175729aad11ddf273ad39d33d1b28c097c1)]:
+  - @langchain/google-common@2.3.9
+
+## 2.3.8
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @langchain/google-common@2.3.8
+
+## 2.3.7
+
+### Patch Changes
+
+- Updated dependencies [[`bbf8a1a`](https://github.com/langchain-ai/langchainjs/commit/bbf8a1af2c668223fd7ac570f0f5b3a4318e3095)]:
+  - @langchain/google-common@2.3.7
+
+## 2.3.6
+
+### Patch Changes
+
+- Updated dependencies [[`4585842`](https://github.com/langchain-ai/langchainjs/commit/4585842d7e7d04ca14dc8976569c7984ad97218d)]:
+  - @langchain/google-common@2.3.6
+
+## 2.3.5
+
+### Patch Changes
+
+- Updated dependencies [[`a903bf5`](https://github.com/langchain-ai/langchainjs/commit/a903bf5e37b6ec9108424f7062c14fa5a31e2a36)]:
+  - @langchain/google-common@2.3.5
+
+## 2.3.4
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @langchain/google-common@2.3.4
+
+## 2.3.3
+
+### Patch Changes
+
+- Updated dependencies [[`2a37b67`](https://github.com/langchain-ai/langchainjs/commit/2a37b672115a99136d645c3f96633d00421312d6)]:
+  - @langchain/google-common@2.3.3
+
+## 2.3.2
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @langchain/google-common@2.3.2
+
+## 2.3.1
+
+### Patch Changes
+
+- Updated dependencies [[`2750442`](https://github.com/langchain-ai/langchainjs/commit/2750442d9aad08446153b87a1f3ff334d7c30d21)]:
+  - @langchain/google-common@2.3.1
+
+## 2.3.0
+
+### Patch Changes
+
+- Updated dependencies [[`477c75a`](https://github.com/langchain-ai/langchainjs/commit/477c75a97f4883f2ae9a40b83ca589405b8944cb)]:
+  - @langchain/google-common@2.3.0
+
+## 2.2.0
+
+### Patch Changes
+
+- Updated dependencies [[`de0958c`](https://github.com/langchain-ai/langchainjs/commit/de0958cdb1b2e31868b038ce48e149ebe7151ba7), [`3aff161`](https://github.com/langchain-ai/langchainjs/commit/3aff161e1ca9cc7e92277ad071e372e5b55a0c6e), [`2e28115`](https://github.com/langchain-ai/langchainjs/commit/2e2811509d75af94f57cedcc3842f178f4c020d1)]:
+  - @langchain/google-common@2.2.0
+
+## 2.1.31
+
+### Patch Changes
+
+- Updated dependencies [[`a640079`](https://github.com/langchain-ai/langchainjs/commit/a64007997a4940f51bba3c1c83dae89d1ccfb692), [`7be1da4`](https://github.com/langchain-ai/langchainjs/commit/7be1da46ee1a2920b08212aeeed34dec57590d62)]:
+  - @langchain/google-common@2.1.31
+
+## 2.1.30
+
+### Patch Changes
+
+- Updated dependencies [[`dfec1b7`](https://github.com/langchain-ai/langchainjs/commit/dfec1b7f8b2c530a43f639dc79d4965a80ea4b79)]:
+  - @langchain/google-common@2.1.30
+
+## 2.1.29
+
+### Patch Changes
+
+- Updated dependencies [[`20a9abe`](https://github.com/langchain-ai/langchainjs/commit/20a9abea23ffacf4ae8dc9a7aeec217143bbdeb6)]:
+  - @langchain/core@1.1.42
+  - @langchain/google-common@2.1.29
+
+## 2.1.28
+
+### Patch Changes
+
+- Updated dependencies [[`589f29c`](https://github.com/langchain-ai/langchainjs/commit/589f29ce844eb252c2d5e6b0f8d26de37763a0d7), [`2e9e696`](https://github.com/langchain-ai/langchainjs/commit/2e9e6969e248a53ede0659a41d0ac8dbaf291ab4)]:
+  - @langchain/core@1.1.41
+  - @langchain/google-common@2.1.28
+
 ## 2.1.27
 
 ### Patch Changes

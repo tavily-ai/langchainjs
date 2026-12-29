@@ -23,6 +23,10 @@ import type {
   ToolMessage,
 } from "@langchain/core/messages/tool";
 import { ResponseInputMessageContentList } from "openai/resources/responses/responses.js";
+import {
+  toResponseInputItems,
+  type ResponseInputItemLike,
+} from "openai/lib/responses/ResponseInputItems.js";
 import { ChatOpenAIReasoningSummary } from "../types.js";
 import {
   isComputerToolCall,
@@ -31,16 +35,47 @@ import {
   parseCustomToolCall,
 } from "../utils/tools.js";
 import {
+  applyPromptCacheBreakpoint,
+  assertAdditionalToolsPlacement,
   getFilenameFromMetadata,
   getRequiredFilenameFromMetadata,
   iife,
   isReasoningModel,
   messageToOpenAIRole,
+  unwrapNonStandard,
 } from "../utils/misc.js";
 import { Converter } from "@langchain/core/utils/format";
 import { completionsApiContentBlockConverter } from "./completions.js";
+import {
+  hasRefusalOutput,
+  normalizeResponseStatus,
+} from "../utils/finish_reason.js";
 
 const _FUNCTION_CALL_IDS_MAP_KEY = "__openai_function_call_ids__";
+
+/** Output item types returned by persistent reasoning; `openai` < 7.73 has no types for them. */
+const PERSISTENT_REASONING_ITEM_TYPES: readonly string[] = [
+  "reasoning_deadline",
+  "current_time_reminder",
+  "clock_call",
+  "clock_call_output",
+];
+
+/** Like `toResponseInputItems`, but passes persistent reasoning items through unchanged. */
+function toStatelessResponseInputItems(
+  output: ResponseInputItemLike[]
+): ResponsesInputItem[] {
+  return output.flatMap((item) =>
+    PERSISTENT_REASONING_ITEM_TYPES.includes(item.type as string)
+      ? [item as unknown as ResponsesInputItem]
+      : toResponseInputItems([item])
+  );
+}
+
+const _CUSTOM_TOOL_CALL_IDS_MAP_KEY = "__openai_custom_tool_call_ids__";
+
+/** Streaming-only marker; not part of @langchain/core ToolCallChunk. */
+type OpenAICustomToolCallChunk = ToolCallChunk & { isCustomTool?: true };
 
 type OpenAIAnnotation =
   OpenAIClient.Responses.ResponseOutputText["annotations"][number];
@@ -204,6 +239,46 @@ export type ResponsesParseInvoke = ExcludeController<
 export type ResponsesInputItem = OpenAIClient.Responses.ResponseInputItem;
 
 /**
+ * Provider-native blocks that the Responses API takes as top-level input items
+ * rather than as message content, keyed by block type. Each is hoisted out of
+ * the message carrying it, to an item immediately preceding that message.
+ */
+const HOISTED_INPUT_ITEMS = new Map<
+  string,
+  (block: ContentBlock) => ResponsesInputItem
+>([
+  [
+    "mcp_approval_response",
+    (block) => ({
+      type: "mcp_approval_response",
+      approval_request_id: block.approval_request_id as string,
+      approve: block.approve as boolean,
+    }),
+  ],
+  [
+    "configuration_update",
+    (block) =>
+      ({
+        type: "configuration_update",
+        reasoning: block.reasoning,
+      }) as unknown as ResponsesInputItem,
+  ],
+  // Sent verbatim: the tool definitions are the caller's to shape.
+  ["additional_tools", (block) => block as unknown as ResponsesInputItem],
+]);
+
+/**
+ * Returns the top-level input item a content block is hoisted to, in either
+ * spelling, or `undefined` if the block is not one the Responses API hoists.
+ */
+function toHoistedInputItem(
+  block: ContentBlock
+): ResponsesInputItem | undefined {
+  const payload = unwrapNonStandard(block);
+  return HOISTED_INPUT_ITEMS.get(payload.type)?.(payload);
+}
+
+/**
  * Converts OpenAI Responses API usage statistics to LangChain's UsageMetadata format.
  *
  * This converter transforms token usage information from OpenAI's Responses API into
@@ -220,6 +295,7 @@ export type ResponsesInputItem = OpenAIClient.Responses.ResponseInputItem;
  *   - `total_tokens`: Combined total of input and output tokens (defaults to 0 if not provided)
  *   - `input_token_details`: Object containing detailed input token information:
  *     - `cache_read`: Number of tokens read from cache (only included if available)
+ *     - `cache_creation`: Number of tokens written to cache (only included if available)
  *   - `output_token_details`: Object containing detailed output token information:
  *     - `reasoning`: Number of tokens used for reasoning (only included if available)
  *
@@ -229,7 +305,7 @@ export type ResponsesInputItem = OpenAIClient.Responses.ResponseInputItem;
  *   input_tokens: 100,
  *   output_tokens: 50,
  *   total_tokens: 150,
- *   input_tokens_details: { cached_tokens: 20 },
+ *   input_tokens_details: { cached_tokens: 20, cache_write_tokens: 30 },
  *   output_tokens_details: { reasoning_tokens: 10 }
  * };
  *
@@ -239,7 +315,7 @@ export type ResponsesInputItem = OpenAIClient.Responses.ResponseInputItem;
  * //   input_tokens: 100,
  * //   output_tokens: 50,
  * //   total_tokens: 150,
- * //   input_token_details: { cache_read: 20 },
+ * //   input_token_details: { cache_read: 20, cache_creation: 30 },
  * //   output_token_details: { reasoning: 10 }
  * // }
  * ```
@@ -247,8 +323,8 @@ export type ResponsesInputItem = OpenAIClient.Responses.ResponseInputItem;
  * @remarks
  * - The function safely handles undefined or null values by using optional chaining
  *   and nullish coalescing operators
- * - Detailed token information (cache_read, reasoning) is only included in the result
- *   if the corresponding values are present in the input
+ * - Detailed token information (cache_read, cache_creation, reasoning) is only included
+ *   in the result if the corresponding values are present in the input
  * - Token counts default to 0 if not provided in the usage object
  * - This converter is specifically designed for OpenAI's Responses API format and
  *   may differ from other OpenAI API endpoints
@@ -260,6 +336,9 @@ export const convertResponsesUsageToUsageMetadata: Converter<
   const inputTokenDetails = {
     ...(usage?.input_tokens_details?.cached_tokens != null && {
       cache_read: usage?.input_tokens_details?.cached_tokens,
+    }),
+    ...(usage?.input_tokens_details?.cache_write_tokens != null && {
+      cache_creation: usage?.input_tokens_details?.cache_write_tokens,
     }),
   };
   const outputTokenDetails = {
@@ -336,7 +415,6 @@ export const convertResponsesMessageToAIMessage: Converter<
     throw error;
   }
 
-  let messageId: string | undefined;
   const content: MessageContent = [];
   const tool_calls: ToolCall[] = [];
   const invalid_tool_calls: InvalidToolCall[] = [];
@@ -376,11 +454,11 @@ export const convertResponsesMessageToAIMessage: Converter<
     tool_outputs?: unknown[];
     parsed?: unknown;
     [_FUNCTION_CALL_IDS_MAP_KEY]?: Record<string, string>;
+    [_CUSTOM_TOOL_CALL_IDS_MAP_KEY]?: Record<string, string>;
   } = {};
 
   for (const item of response.output) {
     if (item.type === "message") {
-      messageId = item.id;
       content.push(
         ...item.content.flatMap((part) => {
           if (part.type === "output_text") {
@@ -448,6 +526,11 @@ export const convertResponsesMessageToAIMessage: Converter<
       const parsed = parseCustomToolCall(item);
       if (parsed) {
         tool_calls.push(parsed);
+        additional_kwargs[_CUSTOM_TOOL_CALL_IDS_MAP_KEY] ??= {};
+        if (item.id && item.call_id) {
+          additional_kwargs[_CUSTOM_TOOL_CALL_IDS_MAP_KEY][item.call_id] =
+            item.id;
+        }
       } else {
         invalid_tool_calls.push(
           makeInvalidToolCall(item, "Malformed custom tool call")
@@ -484,8 +567,20 @@ export const convertResponsesMessageToAIMessage: Converter<
     }
   }
 
+  if (response.status) {
+    response_metadata.finish_reason = response.status;
+    response_metadata.normalized_finish_reason = normalizeResponseStatus(
+      response.status,
+      response.incomplete_details?.reason,
+      {
+        hasToolCalls: tool_calls.length + invalid_tool_calls.length > 0,
+        hasRefusal: hasRefusalOutput(response.output),
+      }
+    );
+  }
+
   return new AIMessage({
-    id: messageId,
+    id: response.id,
     content,
     tool_calls,
     invalid_tool_calls,
@@ -558,7 +653,7 @@ export const convertReasoningSummaryToResponsesReasoningItem: Converter<
   ChatOpenAIReasoningSummary,
   OpenAIClient.Responses.ResponseReasoningItem
 > = (reasoning) => {
-  // combine summary parts that have the the same index and then remove the indexes
+  // combine summary parts that have the same index and then remove the indexes
   const summary = (
     reasoning.summary.length > 1
       ? reasoning.summary.reduce(
@@ -597,7 +692,7 @@ export const convertReasoningSummaryToResponsesReasoningItem: Converter<
  * @returns A ChatGenerationChunk containing:
  *   - `text`: Concatenated text content from all text parts in the event
  *   - `message`: An AIMessageChunk with:
- *     - `id`: Message ID (set when a message output item is added)
+ *     - `id`: Response ID (set on `response.created` / `response.completed`)
  *     - `content`: Array of content blocks (text with optional annotations)
  *     - `tool_call_chunks`: Incremental tool call data (name, args, id)
  *     - `usage_metadata`: Token usage information (only in completion events)
@@ -678,7 +773,6 @@ export const convertResponsesDeltaToChatGenerationChunk: Converter<
     event.type === "response.output_item.added" &&
     event.item.type === "message"
   ) {
-    id = event.item.id;
     const phase = "phase" in event.item ? event.item.phase : undefined;
     if (phase) {
       content.push({
@@ -702,6 +796,32 @@ export const convertResponsesDeltaToChatGenerationChunk: Converter<
 
     additional_kwargs[_FUNCTION_CALL_IDS_MAP_KEY] = {
       [event.item.call_id]: event.item.id,
+    };
+  } else if (
+    event.type === "response.output_item.added" &&
+    event.item.type === "custom_tool_call"
+  ) {
+    tool_call_chunks.push({
+      type: "tool_call_chunk",
+      isCustomTool: true,
+      name: event.item.name,
+      args: event.item.input,
+      id: event.item.call_id,
+      index: event.output_index,
+    } satisfies OpenAICustomToolCallChunk);
+
+    additional_kwargs[_CUSTOM_TOOL_CALL_IDS_MAP_KEY] = {
+      [event.item.call_id]: event.item.id,
+    };
+  } else if (
+    event.type === "response.output_item.done" &&
+    event.item.type === "reasoning" &&
+    event.item.encrypted_content
+  ) {
+    // Encrypted reasoning content is only complete on the done event. Emit it
+    // separately so it merges with the id and summary from output_item.added.
+    additional_kwargs.reasoning = {
+      encrypted_content: event.item.encrypted_content,
     };
   } else if (
     event.type === "response.output_item.done" &&
@@ -749,20 +869,33 @@ export const convertResponsesDeltaToChatGenerationChunk: Converter<
       "custom_tool_call",
       "tool_search_call",
       "tool_search_output",
+      ...PERSISTENT_REASONING_ITEM_TYPES,
     ].includes(event.item.type)
   ) {
     additional_kwargs.tool_outputs = [event.item];
   } else if (event.type === "response.created") {
+    id = event.response.id;
     response_metadata.id = event.response.id;
-    response_metadata.model_name = event.response.model;
-    response_metadata.model = event.response.model;
-  } else if (event.type === "response.completed") {
+  } else if (
+    event.type === "response.completed" ||
+    event.type === "response.incomplete"
+  ) {
+    id = event.response.id;
     const msg = convertResponsesMessageToAIMessage(event.response);
+    response_metadata.model_name = event.response.model;
 
     usage_metadata = convertResponsesUsageToUsageMetadata(event.response.usage);
 
     if (event.response.text?.format?.type === "json_schema" && msg.text) {
-      additional_kwargs.parsed ??= JSON.parse(msg.text);
+      try {
+        additional_kwargs.parsed ??= JSON.parse(msg.text);
+      } catch {
+        // Some models (observed with gpt-5-mini on service_tier: "auto")
+        // intermittently emit trailing characters after a valid JSON object
+        // in the Responses API path. Throw-on-parse kills the entire stream
+        // even though msg.text is otherwise usable. Leave parsed undefined
+        // and let the caller fall back to msg.text or retry. See #10894.
+      }
     }
     for (const [key, value] of Object.entries(event.response)) {
       if (key === "id") continue;
@@ -774,6 +907,11 @@ export const convertResponsesDeltaToChatGenerationChunk: Converter<
         response_metadata[key] = value;
       }
     }
+    for (const key of ["finish_reason", "normalized_finish_reason"]) {
+      if (msg.response_metadata[key] !== undefined) {
+        response_metadata[key] = msg.response_metadata[key];
+      }
+    }
   } else if (
     event.type === "response.function_call_arguments.delta" ||
     event.type === "response.custom_tool_call_input.delta"
@@ -782,16 +920,31 @@ export const convertResponsesDeltaToChatGenerationChunk: Converter<
       type: "tool_call_chunk",
       args: event.delta,
       index: event.output_index,
+      ...(event.type === "response.custom_tool_call_input.delta"
+        ? { isCustomTool: true }
+        : {}),
     });
   } else if (
+    event.type === "response.web_search_call.in_progress" ||
+    event.type === "response.web_search_call.searching" ||
     event.type === "response.web_search_call.completed" ||
-    event.type === "response.file_search_call.completed"
+    event.type === "response.file_search_call.in_progress" ||
+    event.type === "response.file_search_call.searching" ||
+    event.type === "response.file_search_call.completed" ||
+    event.type === "response.image_generation_call.in_progress" ||
+    event.type === "response.image_generation_call.generating" ||
+    event.type === "response.image_generation_call.completed"
   ) {
+    const [, type, status] = event.type.match(/^response\.(.*)\.([^.]+)$/) ?? [
+      "",
+      "",
+      "",
+    ];
     generationInfo = {
       tool_outputs: {
         id: event.item_id,
-        type: event.type.replace("response.", "").replace(".completed", ""),
-        status: "completed",
+        type,
+        status,
       },
     };
   } else if (event.type === "response.refusal.done") {
@@ -886,6 +1039,71 @@ export const convertResponsesDeltaToChatGenerationChunk: Converter<
   });
 };
 
+function resolveImageItem(
+  block: ContentBlock.Multimodal.Image
+): OpenAIClient.Responses.ResponseInputImage | undefined {
+  const detail = iife(() => {
+    const raw = block.metadata?.detail;
+    if (raw === "low" || raw === "high" || raw === "auto") {
+      return raw;
+    }
+    return "auto";
+  });
+  if (block.fileId) {
+    return {
+      type: "input_image",
+      detail,
+      file_id: block.fileId,
+    };
+  }
+  if (block.url) {
+    return {
+      type: "input_image",
+      detail,
+      image_url: block.url,
+    };
+  }
+  if (block.data) {
+    const base64Data =
+      typeof block.data === "string"
+        ? block.data
+        : Buffer.from(block.data).toString("base64");
+    const mimeType = block.mimeType ?? "image/png";
+    return {
+      type: "input_image",
+      detail,
+      image_url: `data:${mimeType};base64,${base64Data}`,
+    };
+  }
+  return undefined;
+}
+
+type ToolOutputItem =
+  OpenAIClient.Responses.ResponseFunctionCallOutputItemList[number];
+
+/** Converts tool content with images into a native `function_call_output` list. */
+function convertToolContentToResponsesOutput(
+  message: ToolMessage
+): OpenAIClient.Responses.ResponseFunctionCallOutputItemList | undefined {
+  if (!Array.isArray(message.content)) {
+    return undefined;
+  }
+  const blocks = message.contentBlocks;
+  if (!blocks.some((block) => block.type === "image")) {
+    return undefined;
+  }
+  return blocks.map((block): ToolOutputItem => {
+    if (block.type === "text") {
+      return { type: "input_text", text: block.text };
+    }
+    if (block.type === "image") {
+      const image = resolveImageItem(block);
+      if (image) return image;
+    }
+    return { type: "input_text", text: JSON.stringify(block) };
+  });
+}
+
 /**
  * Converts a single LangChain BaseMessage to OpenAI Responses API input format.
  *
@@ -929,6 +1147,7 @@ export const convertStandardContentMessageToResponsesInput: Converter<
   BaseMessage,
   OpenAIClient.Responses.ResponseInputItem[]
 > = (message) => {
+  assertAdditionalToolsPlacement(message, "responses");
   const isResponsesMessage =
     AIMessage.isInstance(message) &&
     message.response_metadata?.model_provider === "openai";
@@ -950,6 +1169,27 @@ export const convertStandardContentMessageToResponsesInput: Converter<
         return "assistant";
       }
     });
+
+    // Text parts must match the message role: assistant content uses
+    // `output_text` (the Responses API rejects `input_text` for assistant
+    // messages), every other role uses `input_text`.
+    const withBreakpoint = <T extends object>(
+      block: Record<string, unknown>,
+      part: T
+    ): T =>
+      messageRole === "assistant"
+        ? part
+        : applyPromptCacheBreakpoint(block, part);
+
+    const makeTextPart = (
+      text: string
+    ): ResponseInputMessageContentList[number] =>
+      (messageRole === "assistant"
+        ? { type: "output_text", text, annotations: [] }
+        : {
+            type: "input_text",
+            text,
+          }) as unknown as ResponseInputMessageContentList[number];
 
     let currentMessage: OpenAIClient.Responses.EasyInputMessage | undefined =
       undefined;
@@ -993,7 +1233,7 @@ export const convertStandardContentMessageToResponsesInput: Converter<
       if (typeof currentMessage.content === "string") {
         currentMessage.content =
           currentMessage.content.length > 0
-            ? [{ type: "input_text", text: currentMessage.content }, ...content]
+            ? [makeTextPart(currentMessage.content), ...content]
             : [...content];
       } else {
         currentMessage.content.push(...content);
@@ -1009,45 +1249,6 @@ export const convertStandardContentMessageToResponsesInput: Converter<
       } catch {
         return "{}";
       }
-    };
-
-    const resolveImageItem = (
-      block: ContentBlock.Multimodal.Image
-    ): OpenAIClient.Responses.ResponseInputImage | undefined => {
-      const detail = iife(() => {
-        const raw = block.metadata?.detail;
-        if (raw === "low" || raw === "high" || raw === "auto") {
-          return raw;
-        }
-        return "auto";
-      });
-      if (block.fileId) {
-        return {
-          type: "input_image",
-          detail,
-          file_id: block.fileId,
-        };
-      }
-      if (block.url) {
-        return {
-          type: "input_image",
-          detail,
-          image_url: block.url,
-        };
-      }
-      if (block.data) {
-        const base64Data =
-          typeof block.data === "string"
-            ? block.data
-            : Buffer.from(block.data).toString("base64");
-        const mimeType = block.mimeType ?? "image/png";
-        return {
-          type: "input_image",
-          detail,
-          image_url: `data:${mimeType};base64,${base64Data}`,
-        };
-      }
-      return undefined;
     };
 
     const resolveFileItem = (
@@ -1110,21 +1311,29 @@ export const convertStandardContentMessageToResponsesInput: Converter<
             }))
           : [{ type: "summary_text" as const, text: "" }];
 
-      const reasoningItem: OpenAIClient.Responses.ResponseReasoningItem = {
+      // Only include `id` when we actually have one. Reasoning blocks
+      // reassembled from streaming chunks (e.g. via `streamEvents`) never
+      // carry an id, since OpenAI's streaming protocol omits it. Emitting
+      // `id: ""` makes the Responses API reject the turn with
+      // `400 Invalid 'input[n].id': ''`, so we omit the field instead — the
+      // same way the legacy reconstruction path leaves a missing id off.
+      // Reasoning input items only carry `summary` — the Responses API rejects
+      // a populated `content` array on input (`400 Invalid 'input[n].content':
+      // array too long. Expected an array with maximum length 0`). The reasoning
+      // text is already represented in `summary`, so we do not forward `content`.
+      //
+      // `encrypted_content` is required to replay this item under Zero Data
+      // Retention, so forward it when the block carries one.
+      const encryptedContent = (block as { encrypted_content?: unknown })
+        .encrypted_content;
+      return {
         type: "reasoning",
-        id: block.id ?? "",
+        ...(block.id ? { id: block.id } : {}),
         summary,
-      };
-
-      if (block.reasoning) {
-        reasoningItem.content = [
-          {
-            type: "reasoning_text" as const,
-            text: block.reasoning,
-          },
-        ];
-      }
-      return reasoningItem;
+        ...(typeof encryptedContent === "string"
+          ? { encrypted_content: encryptedContent }
+          : {}),
+      } as OpenAIClient.Responses.ResponseReasoningItem;
     };
 
     const convertFunctionCall = (
@@ -1154,7 +1363,22 @@ export const convertStandardContentMessageToResponsesInput: Converter<
       };
     };
 
+    // Hoisted items are emitted ahead of the message rather than at their
+    // position within it, matching the non-v1 branch, so a message produces the
+    // same input however its content was written. Assistant content is replayed
+    // model output and is never hoisted.
+    const contentBlocks: ContentBlock.Standard[] = [];
     for (const block of message.contentBlocks) {
+      const hoisted =
+        messageRole === "assistant" ? undefined : toHoistedInputItem(block);
+      if (hoisted) {
+        yield hoisted;
+      } else {
+        contentBlocks.push(block);
+      }
+    }
+
+    for (const block of contentBlocks) {
       if (block.type === "text") {
         const phase = iife(() => {
           if (
@@ -1169,7 +1393,20 @@ export const convertStandardContentMessageToResponsesInput: Converter<
           return block.extras
             .phase as OpenAIClient.Responses.EasyInputMessage["phase"];
         });
-        pushMessageContent([{ type: "input_text", text: block.text }], phase);
+        pushMessageContent(
+          [withBreakpoint(block, makeTextPart(block.text))],
+          phase
+        );
+      } else if (block.type === "refusal") {
+        // Only assistant messages accept refusal parts.
+        if (messageRole === "assistant") {
+          pushMessageContent([
+            {
+              type: "refusal",
+              refusal: block.refusal,
+            } as unknown as ResponseInputMessageContentList[number],
+          ]);
+        }
       } else if (block.type === "invalid_tool_call") {
         // no-op
       } else if (block.type === "reasoning") {
@@ -1223,31 +1460,27 @@ export const convertStandardContentMessageToResponsesInput: Converter<
       } else if (block.type === "file") {
         const fileItem = resolveFileItem(block);
         if (fileItem) {
-          pushMessageContent([fileItem]);
+          pushMessageContent([withBreakpoint(block, fileItem)]);
         }
       } else if (block.type === "image") {
         const imageItem = resolveImageItem(block);
         if (imageItem) {
-          pushMessageContent([imageItem]);
+          pushMessageContent([withBreakpoint(block, imageItem)]);
         }
       } else if (block.type === "video") {
         const videoItem = resolveFileItem(block);
         if (videoItem) {
-          pushMessageContent([videoItem]);
+          pushMessageContent([withBreakpoint(block, videoItem)]);
         }
       } else if (block.type === "text-plain") {
         if (block.text) {
-          pushMessageContent([
-            {
-              type: "input_text",
-              text: block.text,
-            },
-          ]);
+          pushMessageContent([withBreakpoint(block, makeTextPart(block.text))]);
         }
       } else if (block.type === "non_standard" && isResponsesMessage) {
         yield* flushMessage();
         yield block.value as ResponsesInputItem;
       }
+      // Consider warning about the dropped block once we have a proper logging solution
     }
     yield* flushMessage();
 
@@ -1320,6 +1553,7 @@ export const convertMessagesToResponsesInput: Converter<
       if (responseMetadata?.output_version === "v1") {
         return convertStandardContentMessageToResponsesInput(lcMsg);
       }
+      assertAdditionalToolsPlacement(lcMsg, "responses");
 
       const additional_kwargs =
         lcMsg.additional_kwargs as BaseMessageFields["additional_kwargs"] & {
@@ -1425,28 +1659,44 @@ export const convertMessagesToResponsesInput: Converter<
                 item.type === "input_text")
           );
 
+        const attachmentOutput = isProviderNativeContent
+          ? undefined
+          : convertToolContentToResponsesOutput(toolMessage);
+
         return {
           type: "function_call_output",
           call_id: toolMessage.tool_call_id,
           id: toolMessage.id?.startsWith("fc_") ? toolMessage.id : undefined,
           output: isProviderNativeContent
             ? (toolMessage.content as OpenAIClient.Responses.ResponseFunctionCallOutputItemList)
-            : typeof toolMessage.content !== "string"
-              ? JSON.stringify(toolMessage.content)
-              : toolMessage.content,
+            : (attachmentOutput ??
+              (typeof toolMessage.content !== "string"
+                ? JSON.stringify(toolMessage.content)
+                : toolMessage.content)),
         };
       }
 
       if (role === "assistant") {
-        // if we have the original response items, just reuse them
+        // If we have the original response items, reuse their canonical order.
+        // This is especially important under ZDR, where independently rebuilding
+        // reasoning and tool-call items loses multiple reasoning payloads and
+        // their interleaving.
         if (
-          !zdrEnabled &&
           responseMetadata?.output != null &&
-          Array.isArray(responseMetadata?.output) &&
-          responseMetadata?.output.length > 0 &&
-          responseMetadata?.output.every((item) => "type" in item)
+          Array.isArray(responseMetadata.output) &&
+          responseMetadata.output.length > 0 &&
+          responseMetadata.output.every(
+            (item) =>
+              typeof item === "object" &&
+              item != null &&
+              "type" in item &&
+              typeof item.type === "string"
+          )
         ) {
-          return responseMetadata?.output;
+          const output = responseMetadata.output as ResponseInputItemLike[];
+          return zdrEnabled
+            ? toStatelessResponseInputItems(output)
+            : (output as ResponsesInputItem[]);
         }
 
         // otherwise, try to reconstruct the response from what we have
@@ -1457,9 +1707,10 @@ export const convertMessagesToResponsesInput: Converter<
         const reasoning = additional_kwargs?.reasoning;
         const hasEncryptedContent = !!reasoning?.encrypted_content;
         /**
-         * With ZDR enabled, OpenAI does not retain reasoning items, so we only send
-         * them when encrypted content is available (via include: ["reasoning.encrypted_content"]).
-         * With ZDR disabled, we include reasoning item ids so OpenAI can reference them, as it's storing them.
+         * With ZDR enabled, OpenAI returns encrypted reasoning content for stateless
+         * replay, so only send reasoning items when that payload is available.
+         * With ZDR disabled, include reasoning item IDs so OpenAI can reference
+         * the stored items.
          */
         if (reasoning && (!zdrEnabled || hasEncryptedContent)) {
           const reasoningItem =
@@ -1467,9 +1718,29 @@ export const convertMessagesToResponsesInput: Converter<
           input.push(reasoningItem);
         }
 
+        const toolOutputs = (
+          (responseMetadata?.output as Array<ResponsesInputItem>)?.length
+            ? responseMetadata?.output
+            : additional_kwargs.tool_outputs
+        ) as Array<ResponsesInputItem> | undefined;
+
+        input.push(
+          ...(toolOutputs ?? []).filter((item) =>
+            PERSISTENT_REASONING_ITEM_TYPES.includes(item.type ?? "")
+          )
+        );
+
         // ai content
         let { content } = lcMsg;
-        if (additional_kwargs?.refusal) {
+        const hasRefusalPart =
+          Array.isArray(content) &&
+          content.some(
+            (item) =>
+              typeof item === "object" &&
+              item !== null &&
+              item.type === "refusal"
+          );
+        if (additional_kwargs?.refusal && !hasRefusalPart) {
           if (typeof content === "string") {
             content = [{ type: "output_text", text: content, annotations: [] }];
           }
@@ -1502,7 +1773,15 @@ export const convertMessagesToResponsesInput: Converter<
                   };
                 }
 
-                if (item.type === "output_text" || item.type === "refusal") {
+                if (item.type === "refusal") {
+                  return {
+                    type: "refusal",
+                    refusal:
+                      typeof item.refusal === "string" ? item.refusal : "",
+                  };
+                }
+
+                if (item.type === "output_text") {
                   return item;
                 }
 
@@ -1527,14 +1806,20 @@ export const convertMessagesToResponsesInput: Converter<
         }
 
         const functionCallIds = additional_kwargs?.[_FUNCTION_CALL_IDS_MAP_KEY];
+        const customToolCallIds =
+          additional_kwargs?.[_CUSTOM_TOOL_CALL_IDS_MAP_KEY];
 
         if (AIMessage.isInstance(lcMsg) && !!lcMsg.tool_calls?.length) {
           input.push(
             ...lcMsg.tool_calls.map((toolCall): ResponsesInputItem => {
-              if (isCustomToolCall(toolCall)) {
+              if (isCustomToolCall(toolCall, customToolCallIds)) {
                 return {
                   type: "custom_tool_call",
-                  id: toolCall.call_id,
+                  id:
+                    "call_id" in toolCall &&
+                    typeof toolCall.call_id === "string"
+                      ? toolCall.call_id
+                      : (customToolCallIds?.[toolCall.id ?? ""] ?? ""),
                   call_id: toolCall.id ?? "",
                   input: toolCall.args.input,
                   name: toolCall.name,
@@ -1571,12 +1856,6 @@ export const convertMessagesToResponsesInput: Converter<
           );
         }
 
-        const toolOutputs = (
-          responseMetadata?.output as Array<ResponsesInputItem>
-        )?.length
-          ? responseMetadata?.output
-          : additional_kwargs.tool_outputs;
-
         const fallthroughCallTypes: ResponsesInputItem["type"][] = [
           "computer_call",
           "mcp_call",
@@ -1587,8 +1866,7 @@ export const convertMessagesToResponsesInput: Converter<
         ];
 
         if (toolOutputs != null) {
-          const castToolOutputs = toolOutputs as Array<ResponsesInputItem>;
-          const fallthroughCalls = castToolOutputs?.filter((item) =>
+          const fallthroughCalls = toolOutputs.filter((item) =>
             fallthroughCallTypes.includes(item.type)
           );
           if (fallthroughCalls.length > 0) input.push(...fallthroughCalls);
@@ -1603,25 +1881,57 @@ export const convertMessagesToResponsesInput: Converter<
         }
 
         const messages: ResponsesInputItem[] = [];
-        const content = (lcMsg.content as ContentBlock[]).flatMap((item) => {
-          if (item.type === "mcp_approval_response") {
-            messages.push({
-              type: "mcp_approval_response",
-              approval_request_id: item.approval_request_id as string,
-              approve: item.approve as boolean,
-            });
+        const content = (lcMsg.content as ContentBlock[]).flatMap((block) => {
+          const hoisted = toHoistedInputItem(block);
+          if (hoisted) {
+            // Hoisted to a top-level item preceding the message.
+            messages.push(hoisted);
+            return [];
           }
+          const item = unwrapNonStandard(block);
           if (isDataContentBlock(item)) {
-            return convertToProviderContentBlock(
+            // The Responses API supports file URLs natively, but the Chat
+            // Completions converter rejects URL file blocks. Convert standard
+            // file blocks to the native `input_file` shape instead of routing
+            // them through the completions converter.
+            if (item.type === "file") {
+              const filename = getFilenameFromMetadata(item);
+              if (item.source_type === "url") {
+                return applyPromptCacheBreakpoint(item, {
+                  type: "input_file",
+                  file_url: item.url,
+                  ...(filename ? { filename } : {}),
+                });
+              }
+              if (item.source_type === "id") {
+                return applyPromptCacheBreakpoint(item, {
+                  type: "input_file",
+                  file_id: item.id,
+                  ...(filename ? { filename } : {}),
+                });
+              }
+              if (item.source_type === "base64") {
+                const mimeType = item.mime_type ?? "";
+                return applyPromptCacheBreakpoint(item, {
+                  type: "input_file",
+                  file_data: `data:${mimeType};base64,${item.data}`,
+                  filename: getRequiredFilenameFromMetadata(item),
+                });
+              }
+            }
+            return applyPromptCacheBreakpoint(
               item,
-              completionsApiContentBlockConverter
+              convertToProviderContentBlock(
+                item,
+                completionsApiContentBlockConverter
+              )
             );
           }
           if (item.type === "text") {
-            return {
+            return applyPromptCacheBreakpoint(item, {
               type: "input_text",
               text: item.text,
-            };
+            });
           }
           if (item.type === "image_url") {
             const imageUrl = iife(() => {
@@ -1648,11 +1958,11 @@ export const convertMessagesToResponsesInput: Converter<
               }
               return undefined;
             });
-            return {
+            return applyPromptCacheBreakpoint(item, {
               type: "input_image",
               image_url: imageUrl,
               detail,
-            };
+            });
           }
           if (
             item.type === "input_text" ||
@@ -1661,6 +1971,7 @@ export const convertMessagesToResponsesInput: Converter<
           ) {
             return item;
           }
+          // Consider warning about the dropped block once we have a proper logging solution
           return [];
         });
 

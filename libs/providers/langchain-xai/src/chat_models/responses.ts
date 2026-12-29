@@ -1,4 +1,5 @@
 import { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager";
+import type { ChatModelStreamEvent } from "@langchain/core/language_models/event";
 import { AIMessage, BaseMessage } from "@langchain/core/messages";
 import {
   BaseChatModel,
@@ -28,6 +29,7 @@ import {
   convertStreamEventToChunk,
   extractTextFromOutput,
 } from "../converters/responses.js";
+import { convertXAIResponsesStream } from "../utils/responses_stream_events.js";
 
 // Re-export types for convenience
 export type {
@@ -51,7 +53,7 @@ export type {
  * import { ChatXAIResponses } from "@langchain/xai";
  *
  * const llm = new ChatXAIResponses({
- *   model: "grok-3",
+ *   model: "grok-4.7",
  *   temperature: 0.7,
  * });
  *
@@ -136,7 +138,7 @@ export class ChatXAIResponses<
     }
 
     this.apiKey = apiKey;
-    this.model = fields?.model ?? "grok-3";
+    this.model = fields?.model ?? "grok-4.7";
     this.streaming = fields?.streaming ?? false;
     this.temperature = fields?.temperature;
     this.topP = fields?.topP;
@@ -378,6 +380,37 @@ export class ChatXAIResponses<
           : undefined,
       },
     };
+  }
+
+  async *_streamChatModelEvents(
+    messages: BaseMessage[],
+    options: this["ParsedCallOptions"],
+    _runManager?: CallbackManagerForLLMRun
+  ): AsyncGenerator<ChatModelStreamEvent> {
+    const invocationParams = this.invocationParams(options);
+    const input = convertMessagesToResponsesInput(messages);
+
+    const streamIterable = await this._makeRequest({
+      input,
+      ...invocationParams,
+      stream: true,
+    } as XAIResponsesCreateParamsStreaming);
+
+    const abortableStream = async function* (
+      source: AsyncIterable<XAIResponsesStreamEvent>,
+      signal?: AbortSignal
+    ) {
+      for await (const event of source) {
+        if (signal?.aborted) {
+          return;
+        }
+        yield event;
+      }
+    };
+
+    yield* convertXAIResponsesStream(
+      abortableStream(streamIterable, options.signal)
+    );
   }
 
   async *_streamResponseChunks(

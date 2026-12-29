@@ -1,4 +1,4 @@
-import { describe, expect, test, vi } from "vitest";
+import { describe, expect, test, vi, afterEach } from "vitest";
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { ChatBedrockConverse } from "../chat_models.js";
 import type {
@@ -24,8 +24,16 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
     }
   }
   class BedrockRuntimeClient {
+    static lastConfig: unknown;
+    static mockSend?: (command: unknown, options?: unknown) => Promise<unknown>;
     middlewareStack = { add: vi.fn() };
-    async send(command: unknown) {
+    constructor(config: unknown) {
+      BedrockRuntimeClient.lastConfig = config;
+    }
+    async send(command: unknown, options?: unknown) {
+      if (BedrockRuntimeClient.mockSend) {
+        return BedrockRuntimeClient.mockSend(command, options);
+      }
       // Non-stream path
       if (
         (command as { constructor?: unknown })?.constructor === ConverseCommand
@@ -80,6 +88,7 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
 });
 
 import {
+  BedrockRuntimeClient,
   ConverseCommand,
   ConverseStreamCommand,
 } from "@aws-sdk/client-bedrock-runtime";
@@ -93,6 +102,112 @@ describe("ChatBedrockConverse invocationParams", () => {
     },
     model: "anthropic.claude-3-sonnet-20240229-v1:0",
   };
+
+  test("configures bearer auth from constructor token", async () => {
+    const model = new ChatBedrockConverse({
+      ...baseConstructorArgs,
+      bedrockBearerToken: "test-bearer-token",
+    });
+    const clientClass = BedrockRuntimeClient as unknown as {
+      lastConfig?: {
+        authSchemePreference?: string[];
+        credentials?: unknown;
+        token?: () => Promise<{ token: string }>;
+      };
+    };
+
+    expect(model.bedrockBearerToken).toBe("test-bearer-token");
+    expect(clientClass.lastConfig?.authSchemePreference).toEqual([
+      "httpBearerAuth",
+    ]);
+    expect(clientClass.lastConfig?.credentials).toBeUndefined();
+    await expect(clientClass.lastConfig?.token?.()).resolves.toEqual({
+      token: "test-bearer-token",
+    });
+  });
+
+  test("configures LangSmith Gateway endpoint and bearer auth", async () => {
+    vi.stubEnv("LANGSMITH_GATEWAY", "true");
+    vi.stubEnv("LANGSMITH_GATEWAY_API_KEY", "gateway-key");
+    try {
+      const model = new ChatBedrockConverse(baseConstructorArgs);
+      const clientClass = BedrockRuntimeClient as unknown as {
+        lastConfig?: {
+          endpoint?: string;
+          authSchemePreference?: string[];
+          credentials?: unknown;
+          token?: () => Promise<{ token: string }>;
+        };
+      };
+
+      expect(model.bedrockBearerToken).toBe("gateway-key");
+      expect(clientClass.lastConfig?.endpoint).toBe(
+        "https://gateway.smith.langchain.com/bedrock"
+      );
+      expect(clientClass.lastConfig?.authSchemePreference).toEqual([
+        "httpBearerAuth",
+      ]);
+      expect(clientClass.lastConfig?.credentials).toBeUndefined();
+      await expect(clientClass.lastConfig?.token?.()).resolves.toEqual({
+        token: "gateway-key",
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  test("prefers explicit Bedrock configuration over LangSmith Gateway", async () => {
+    vi.stubEnv("LANGSMITH_GATEWAY", "true");
+    vi.stubEnv("LANGSMITH_GATEWAY_API_KEY", "gateway-key");
+    try {
+      const model = new ChatBedrockConverse({
+        ...baseConstructorArgs,
+        endpointHost: "bedrock.example.com",
+        bedrockBearerToken: "bedrock-key",
+      });
+      const clientClass = BedrockRuntimeClient as unknown as {
+        lastConfig?: {
+          endpoint?: string;
+          token?: () => Promise<{ token: string }>;
+        };
+      };
+
+      expect(model.bedrockBearerToken).toBe("bedrock-key");
+      expect(clientClass.lastConfig?.endpoint).toBe(
+        "https://bedrock.example.com"
+      );
+      await expect(clientClass.lastConfig?.token?.()).resolves.toEqual({
+        token: "bedrock-key",
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  test("configures bearer auth from AWS_BEARER_TOKEN_BEDROCK", async () => {
+    process.env.AWS_BEARER_TOKEN_BEDROCK = "env-bearer-token";
+    try {
+      const model = new ChatBedrockConverse(baseConstructorArgs);
+      const clientClass = BedrockRuntimeClient as unknown as {
+        lastConfig?: {
+          authSchemePreference?: string[];
+          credentials?: unknown;
+          token?: () => Promise<{ token: string }>;
+        };
+      };
+
+      expect(model.bedrockBearerToken).toBe("env-bearer-token");
+      expect(clientClass.lastConfig?.authSchemePreference).toEqual([
+        "httpBearerAuth",
+      ]);
+      expect(clientClass.lastConfig?.credentials).toBeUndefined();
+      await expect(clientClass.lastConfig?.token?.()).resolves.toEqual({
+        token: "env-bearer-token",
+      });
+    } finally {
+      delete process.env.AWS_BEARER_TOKEN_BEDROCK;
+    }
+  });
 
   describe("inferenceConfig conditional logic", () => {
     test("covers all inferenceConfig scenarios compactly", () => {
@@ -307,6 +422,233 @@ describe("ChatBedrockConverse invocationParams", () => {
     );
   });
 
+  describe("prompt caching request mapping", () => {
+    test("invoke maps cache_control to system, messages, and tools", async () => {
+      const model = new ChatBedrockConverse(baseConstructorArgs);
+      await model.invoke(
+        [new SystemMessage("System prompt"), new HumanMessage("Hello")],
+        {
+          cache_control: { type: "ephemeral", ttl: "1h" },
+          tools: [
+            {
+              toolSpec: {
+                name: "get_weather",
+                description: "Get weather",
+                inputSchema: {
+                  json: { type: "object", properties: {} },
+                },
+              },
+            },
+          ],
+        }
+      );
+
+      const input = Reflect.get(
+        ConverseCommand,
+        "lastInput"
+      ) as ConverseCommandInput;
+
+      expect(input.system).toEqual([
+        { text: "System prompt" },
+        { cachePoint: { type: "default", ttl: "1h" } },
+      ]);
+      expect(input.messages?.[0].content).toEqual([
+        { text: "Hello" },
+        { cachePoint: { type: "default", ttl: "1h" } },
+      ]);
+      expect(input.toolConfig?.tools).toEqual([
+        {
+          toolSpec: {
+            name: "get_weather",
+            description: "Get weather",
+            inputSchema: {
+              json: { type: "object", properties: {} },
+            },
+          },
+        },
+        { cachePoint: { type: "default", ttl: "1h" } },
+      ]);
+    });
+
+    test("stream maps cache_control to system and last message", async () => {
+      const model = new ChatBedrockConverse(baseConstructorArgs);
+      const stream = await model.stream(
+        [new SystemMessage("System prompt"), new HumanMessage("Hello")],
+        {
+          cache_control: { type: "ephemeral" },
+        }
+      );
+      for await (const _chunk of stream) {
+        // Fully consume stream so command is executed.
+      }
+
+      const input = Reflect.get(
+        ConverseStreamCommand,
+        "lastInput"
+      ) as ConverseStreamCommandInput;
+
+      expect(input.system).toEqual([
+        { text: "System prompt" },
+        { cachePoint: { type: "default" } },
+      ]);
+      expect(input.messages?.[0].content).toEqual([
+        { text: "Hello" },
+        { cachePoint: { type: "default" } },
+      ]);
+    });
+
+    const fileBlock = (mimeType: string) => ({
+      type: "file",
+      source_type: "base64",
+      mime_type: mimeType,
+      data: "JVBERi0xLjQ=",
+      metadata: { filename: "report" },
+    });
+    const pngBlock = {
+      type: "image_url",
+      image_url: "data:image/png;base64,iVBORw0KGgo=",
+    };
+    const xlsxMimeType =
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    const claude = "us.anthropic.claude-sonnet-4-6";
+    const nova = "us.amazon.nova-pro-v1:0";
+
+    const docxMimeType =
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+    test.each([
+      {
+        modelId: claude,
+        label: "pdf",
+        block: fileBlock("application/pdf"),
+        kind: "document",
+        expected: true,
+      },
+      {
+        modelId: claude,
+        label: "png",
+        block: pngBlock,
+        kind: "image",
+        expected: true,
+      },
+      {
+        modelId: claude,
+        label: "xlsx",
+        block: fileBlock(xlsxMimeType),
+        kind: "document",
+        expected: false,
+      },
+      {
+        modelId: claude,
+        label: "docx",
+        block: fileBlock(docxMimeType),
+        kind: "document",
+        expected: false,
+      },
+      {
+        modelId: nova,
+        label: "xlsx",
+        block: fileBlock(xlsxMimeType),
+        kind: "document",
+        expected: true,
+      },
+      {
+        modelId: nova,
+        label: "csv",
+        block: fileBlock("text/csv"),
+        kind: "document",
+        expected: true,
+      },
+      {
+        modelId: nova,
+        label: "pdf",
+        block: fileBlock("application/pdf"),
+        kind: "document",
+        expected: false,
+      },
+      {
+        modelId: nova,
+        label: "png",
+        block: pngBlock,
+        kind: "image",
+        expected: false,
+      },
+      {
+        modelId: "mistral.mistral-large-2407-v1:0",
+        label: "pdf",
+        block: fileBlock("application/pdf"),
+        kind: "document",
+        expected: false,
+      },
+    ])(
+      "$modelId with a $label tail adds the message cachePoint: $expected",
+      async ({
+        modelId,
+        block: mediaBlock,
+        kind,
+        expected: expectCachePoint,
+      }) => {
+        const model = new ChatBedrockConverse({
+          ...baseConstructorArgs,
+          model: modelId,
+        });
+        await model.invoke(
+          [
+            new SystemMessage("System prompt"),
+            new HumanMessage({
+              content: [{ type: "text", text: "handle it" }, mediaBlock],
+            }),
+          ],
+          { cache_control: { type: "ephemeral" } }
+        );
+
+        const input = Reflect.get(
+          ConverseCommand,
+          "lastInput"
+        ) as ConverseCommandInput;
+
+        const content = input.messages?.[0].content ?? [];
+        expect(content[1]).toHaveProperty(kind);
+        if (expectCachePoint) {
+          expect(content).toHaveLength(3);
+          expect(content[2]).toEqual({ cachePoint: { type: "default" } });
+        } else {
+          expect(content).toHaveLength(2);
+        }
+        expect(input.system).toEqual([
+          { text: "System prompt" },
+          { cachePoint: { type: "default" } },
+        ]);
+      }
+    );
+
+    test("adds the message cachePoint when text follows a media block", async () => {
+      const model = new ChatBedrockConverse(baseConstructorArgs);
+      await model.invoke(
+        [
+          new HumanMessage({
+            content: [
+              fileBlock(xlsxMimeType),
+              { type: "text", text: "summarize this" },
+            ],
+          }),
+        ],
+        { cache_control: { type: "ephemeral" } }
+      );
+
+      const input = Reflect.get(
+        ConverseCommand,
+        "lastInput"
+      ) as ConverseCommandInput;
+
+      const content = input.messages?.[0].content ?? [];
+      expect(content).toHaveLength(3);
+      expect(content[0]).toHaveProperty("document");
+      expect(content[1]).toEqual({ text: "summarize this" });
+      expect(content[2]).toEqual({ cachePoint: { type: "default" } });
+    });
+  });
+
   describe("defaultHeaders middleware", () => {
     test("registers middleware on client when defaultHeaders are provided", () => {
       const model = new ChatBedrockConverse({
@@ -337,6 +679,108 @@ describe("ChatBedrockConverse invocationParams", () => {
     test("does not register middleware when defaultHeaders is absent", () => {
       const model = new ChatBedrockConverse({ ...baseConstructorArgs });
       expect(model.client.middlewareStack.add).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("retries and AsyncCaller integration", () => {
+    const mockedClient = BedrockRuntimeClient as unknown as {
+      mockSend?: (command: unknown, options?: unknown) => Promise<unknown>;
+    };
+
+    afterEach(() => {
+      mockedClient.mockSend = undefined;
+    });
+
+    test("retries transient failure on invoke when maxRetries is configured", async () => {
+      let attempts = 0;
+      const onFailedAttempt = vi.fn();
+      mockedClient.mockSend = vi.fn(async () => {
+        attempts++;
+        if (attempts === 1) {
+          throw new Error("Temporary network error");
+        }
+        return {
+          output: {
+            message: {
+              role: "assistant",
+              content: [{ text: "Recovered response" }],
+            },
+          },
+          usage: {
+            inputTokens: 10,
+            outputTokens: 5,
+            totalTokens: 15,
+          },
+        };
+      });
+
+      const model = new ChatBedrockConverse({
+        ...baseConstructorArgs,
+        maxRetries: 2,
+        onFailedAttempt,
+      });
+
+      const response = await model.invoke("Hello");
+      expect(response.content).toBe("Recovered response");
+      expect(attempts).toBe(2);
+      expect(onFailedAttempt).toHaveBeenCalledTimes(1);
+    });
+
+    test("retries transient failure on stream when maxRetries is configured", async () => {
+      let attempts = 0;
+      const onFailedAttempt = vi.fn();
+      mockedClient.mockSend = vi.fn(async () => {
+        attempts++;
+        if (attempts === 1) {
+          throw new Error("Temporary stream error");
+        }
+        return {
+          stream: (async function* () {
+            yield {
+              contentBlockDelta: {
+                contentBlockIndex: 0,
+                delta: { text: "Stream recovered" },
+              },
+            };
+          })(),
+        };
+      });
+
+      const model = new ChatBedrockConverse({
+        ...baseConstructorArgs,
+        maxRetries: 2,
+        onFailedAttempt,
+      });
+
+      const chunks = [];
+      for await (const chunk of await model.stream("Hello")) {
+        chunks.push(chunk);
+      }
+      expect(chunks.map((c) => c.text).join("")).toBe("Stream recovered");
+      expect(attempts).toBe(2);
+      expect(onFailedAttempt).toHaveBeenCalledTimes(1);
+    });
+
+    test("respects call-level maxRetries override", async () => {
+      let attempts = 0;
+      const onFailedAttempt = vi.fn();
+      mockedClient.mockSend = vi.fn(async () => {
+        attempts++;
+        throw new Error("Persistent error");
+      });
+
+      const model = new ChatBedrockConverse({
+        ...baseConstructorArgs,
+        maxRetries: 5,
+        onFailedAttempt,
+      });
+
+      await expect(model.invoke("Hello", { maxRetries: 1 })).rejects.toThrow(
+        "Persistent error"
+      );
+      // Initial attempt + 1 retry = 2 attempts total
+      expect(attempts).toBe(2);
+      expect(onFailedAttempt).toHaveBeenCalledTimes(2);
     });
   });
 });

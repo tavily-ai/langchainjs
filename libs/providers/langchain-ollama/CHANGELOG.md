@@ -1,5 +1,38 @@
 # @langchain/ollama
 
+## 1.3.2
+
+### Patch Changes
+
+- [#11813](https://github.com/langchain-ai/langchainjs/pull/11813) [`d07be2f`](https://github.com/langchain-ai/langchainjs/commit/d07be2ffdd7f6953094bf0b5a76a3324cc2b9668) Thanks [@byhow](https://github.com/byhow)! - Check message and content block types when converting messages for Ollama
+
+  `convertToOllamaMessages` now picks each message's converter with the message
+  classes' `isInstance` type guards instead of comparing `_getType()`, and checks
+  human-message content blocks before reading them. Valid messages convert
+  exactly as before. Malformed human content blocks now fail with a clear error:
+  an `image_url` block without an `image_url` throws
+  `Unsupported content type: image_url` instead of a `TypeError`, and a `text`
+  block whose `text` is not a string throws `Unsupported content type: text`
+  instead of sending a non-string `content` to Ollama.
+
+## 1.3.1
+
+### Patch Changes
+
+- [#12252](https://github.com/langchain-ai/langchainjs/pull/12252) [`bbf8a1a`](https://github.com/langchain-ai/langchainjs/commit/bbf8a1af2c668223fd7ac570f0f5b3a4318e3095) Thanks [@thushanth-bengre-langchain](https://github.com/thushanth-bengre-langchain)! - Set `finish_reason` (the `done_reason`) and `normalized_finish_reason` in `response_metadata` on `invoke` and streamed results, and emit them on `message-finish`; unmapped values normalize to `other`.
+
+## 1.3.0
+
+### Minor Changes
+
+- [#10924](https://github.com/langchain-ai/langchainjs/pull/10924) [`2e28115`](https://github.com/langchain-ai/langchainjs/commit/2e2811509d75af94f57cedcc3842f178f4c020d1) Thanks [@christian-bromann](https://github.com/christian-bromann)! - feat(ollama): add native streamEvents event conversion
+
+## 1.2.7
+
+### Patch Changes
+
+- [#10776](https://github.com/langchain-ai/langchainjs/pull/10776) [`20a9abe`](https://github.com/langchain-ai/langchainjs/commit/20a9abea23ffacf4ae8dc9a7aeec217143bbdeb6) Thanks [@hntrl](https://github.com/hntrl)! - fix(deps): remediate uuid vulnerability by removing direct uuid usage
+
 ## 1.2.6
 
 ### Patch Changes

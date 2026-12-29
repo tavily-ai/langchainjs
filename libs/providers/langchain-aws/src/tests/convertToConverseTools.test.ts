@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { convertToConverseTools } from "../utils/tools.js";
+import {
+  convertToConverseTools,
+  supportedToolChoiceValuesForModel,
+} from "../utils/tools.js";
 import { tool } from "@langchain/core/tools";
 import { z } from "zod/v3";
 
@@ -52,13 +55,13 @@ describe("convertToConverseTools", () => {
 
     expect(result).toHaveLength(2);
     expect(result[0]).toHaveProperty("toolSpec");
-    expect(result[0].toolSpec.name).toBe("calculate");
-    expect(result[0].toolSpec.description).toBe(
+    expect(result[0].toolSpec?.name).toBe("calculate");
+    expect(result[0].toolSpec?.description).toBe(
       "Calculate the result of an operation"
     );
     expect(result[1]).toHaveProperty("toolSpec");
-    expect(result[1].toolSpec.name).toBe("extract-1");
-    expect(result[1].toolSpec.description).toBe(
+    expect(result[1].toolSpec?.name).toBe("extract-1");
+    expect(result[1].toolSpec?.description).toBe(
       "Tool for extracting structured output from the model's response."
     );
   });
@@ -79,10 +82,10 @@ describe("convertToConverseTools", () => {
     const result = convertToConverseTools([tool1, tool2]);
 
     expect(result).toHaveLength(2);
-    expect(result[0].toolSpec.name).toBe("tool1");
-    expect(result[0].toolSpec.description).toBe("First tool");
-    expect(result[1].toolSpec.name).toBe("tool2");
-    expect(result[1].toolSpec.description).toBe("Second tool");
+    expect(result[0].toolSpec?.name).toBe("tool1");
+    expect(result[0].toolSpec?.description).toBe("First tool");
+    expect(result[1].toolSpec?.name).toBe("tool2");
+    expect(result[1].toolSpec?.description).toBe("Second tool");
   });
 
   it("should handle all OpenAI format tools", () => {
@@ -117,10 +120,10 @@ describe("convertToConverseTools", () => {
     const result = convertToConverseTools([openAITool1, openAITool2]);
 
     expect(result).toHaveLength(2);
-    expect(result[0].toolSpec.name).toBe("extract-1");
-    expect(result[0].toolSpec.description).toBe("First extract tool");
-    expect(result[1].toolSpec.name).toBe("extract-2");
-    expect(result[1].toolSpec.description).toBe("Second extract tool");
+    expect(result[0].toolSpec?.name).toBe("extract-1");
+    expect(result[0].toolSpec?.description).toBe("First extract tool");
+    expect(result[1].toolSpec?.name).toBe("extract-2");
+    expect(result[1].toolSpec?.description).toBe("Second extract tool");
   });
 
   it("should handle Bedrock tools", () => {
@@ -210,9 +213,128 @@ describe("convertToConverseTools", () => {
     const result = convertToConverseTools(mixedTools);
 
     expect(result).toHaveLength(4);
-    expect(result[0].toolSpec.name).toBe("langchain-1");
-    expect(result[1].toolSpec.name).toBe("openai-1");
-    expect(result[2].toolSpec.name).toBe("langchain-2");
-    expect(result[3].toolSpec.name).toBe("openai-2");
+    expect(result[0].toolSpec?.name).toBe("langchain-1");
+    expect(result[1].toolSpec?.name).toBe("openai-1");
+    expect(result[2].toolSpec?.name).toBe("langchain-2");
+    expect(result[3].toolSpec?.name).toBe("openai-2");
+  });
+});
+
+describe("supportedToolChoiceValuesForModel", () => {
+  const CLAUDE_TOOL_CHOICES: Array<"auto" | "any" | "tool"> = [
+    "auto",
+    "any",
+    "tool",
+  ];
+
+  it("returns tool choice values for Claude 3 models", () => {
+    expect(
+      supportedToolChoiceValuesForModel(
+        "anthropic.claude-3-sonnet-20240229-v1:0"
+      )
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+    expect(
+      supportedToolChoiceValuesForModel(
+        "anthropic.claude-3-5-haiku-20241022-v1:0"
+      )
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+  });
+
+  it("returns tool choice values for Claude Sonnet 4 models", () => {
+    expect(
+      supportedToolChoiceValuesForModel(
+        "anthropic.claude-sonnet-4-5-20250929-v1:0"
+      )
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+  });
+
+  it("returns tool choice values for Claude Opus 4 models", () => {
+    expect(
+      supportedToolChoiceValuesForModel("anthropic.claude-opus-4-20250514-v1:0")
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+  });
+
+  it("returns tool choice values for Claude Haiku 4 models", () => {
+    expect(
+      supportedToolChoiceValuesForModel(
+        "anthropic.claude-haiku-4-5-20251001-v1:0"
+      )
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+  });
+
+  it("returns tool choice values for Claude Haiku 4 regional inference profiles", () => {
+    expect(
+      supportedToolChoiceValuesForModel(
+        "eu.anthropic.claude-haiku-4-5-20251001-v1:0"
+      )
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+    expect(
+      supportedToolChoiceValuesForModel(
+        "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+      )
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+    expect(
+      supportedToolChoiceValuesForModel(
+        "ap.anthropic.claude-haiku-4-5-20251001-v1:0"
+      )
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+  });
+
+  it("returns tool choice values for other Claude 4 regional inference profiles", () => {
+    expect(
+      supportedToolChoiceValuesForModel(
+        "eu.anthropic.claude-sonnet-4-5-20250929-v1:0"
+      )
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+    expect(
+      supportedToolChoiceValuesForModel(
+        "us.anthropic.claude-opus-4-20250514-v1:0"
+      )
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+  });
+
+  it("returns tool choice values for Claude Sonnet 5 models", () => {
+    expect(
+      supportedToolChoiceValuesForModel("anthropic.claude-sonnet-5")
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+    expect(
+      supportedToolChoiceValuesForModel("us.anthropic.claude-sonnet-5")
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+  });
+
+  it("returns tool choice values for Claude Opus 5 models", () => {
+    expect(
+      supportedToolChoiceValuesForModel("anthropic.claude-opus-5")
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+    expect(
+      supportedToolChoiceValuesForModel("eu.anthropic.claude-opus-5")
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+  });
+
+  it("returns tool choice values for Claude Haiku 5 models", () => {
+    expect(
+      supportedToolChoiceValuesForModel("anthropic.claude-haiku-5")
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+    expect(
+      supportedToolChoiceValuesForModel("ap.anthropic.claude-haiku-5")
+    ).toEqual(CLAUDE_TOOL_CHOICES);
+  });
+
+  it("returns tool choice values for Mistral Large models", () => {
+    expect(
+      supportedToolChoiceValuesForModel("mistral.mistral-large-2407-v1:0")
+    ).toEqual(["auto", "any"]);
+  });
+
+  it("returns undefined for Claude 2 and other unsupported models", () => {
+    expect(
+      supportedToolChoiceValuesForModel("anthropic.claude-v2")
+    ).toBeUndefined();
+    expect(
+      supportedToolChoiceValuesForModel("cohere.command-text-v14")
+    ).toBeUndefined();
+    expect(
+      supportedToolChoiceValuesForModel("mistral.mistral-7b-instruct-v0:2")
+    ).toBeUndefined();
   });
 });

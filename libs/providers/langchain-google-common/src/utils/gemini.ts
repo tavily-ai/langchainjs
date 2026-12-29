@@ -1,4 +1,4 @@
-import { v4 as uuidv4 } from "uuid";
+import { v4 as uuidv4 } from "@langchain/core/utils/uuid";
 import {
   ContentBlock,
   AIMessage,
@@ -69,6 +69,10 @@ import {
   GoogleAIToolType,
   GeminiSearchToolAttributes,
 } from "../types.js";
+import {
+  mapGeminiFinishReason,
+  toFinishReasonMetadata,
+} from "./finish_reason.js";
 import { GoogleAISafetyError } from "./safety.js";
 import { MediaBlob } from "../experimental/utils/media_core.js";
 import { schemaToGeminiParameters } from "./zod_to_gemini_parameters.js";
@@ -825,14 +829,12 @@ export function getGeminiAPI(config?: GeminiAPIConfig): GoogleAIAPI {
     );
     let toolParts: GeminiPart[];
     if (isAIMessage(message) && !!message.tool_calls?.length) {
-      toolParts = message.tool_calls.map(
-        (toolCall): GeminiPart => ({
-          functionCall: {
-            name: toolCall.name,
-            args: toolCall.args,
-          },
-        })
-      );
+      toolParts = message.tool_calls.map((toolCall): GeminiPart => ({
+        functionCall: {
+          name: toolCall.name,
+          args: toolCall.args,
+        },
+      }));
     } else {
       toolParts = messageKwargsToParts(message.additional_kwargs);
     }
@@ -883,16 +885,18 @@ export function getGeminiAPI(config?: GeminiAPIConfig): GoogleAIAPI {
     const contentStr =
       typeof message.content === "string"
         ? message.content
-        : (message.content as ContentBlock[]).reduce(
-            (acc: string, content: ContentBlock) => {
-              if (content.type === "text") {
-                return acc + content.text;
-              } else {
-                return acc;
-              }
-            },
-            ""
-          );
+        : Array.isArray(message.content)
+          ? (message.content as ContentBlock[]).reduce(
+              (acc: string, content: ContentBlock) => {
+                if (content.type === "text") {
+                  return acc + content.text;
+                } else {
+                  return acc;
+                }
+              },
+              ""
+            )
+          : JSON.stringify(message.content);
     // Hacky :(
     const responseName =
       (isAIMessage(prevMessage) && !!prevMessage.tool_calls?.length
@@ -1248,7 +1252,10 @@ export function getGeminiAPI(config?: GeminiAPIConfig): GoogleAIAPI {
       const input_token_details: InputTokenDetails = {};
       addModalityCounts(usageMetadata.promptTokensDetails, input_token_details);
       if (typeof usageMetadata?.cachedContentTokenCount === "number") {
-        input_token_details.cache_read = usageMetadata.cachedContentTokenCount;
+        input_token_details.cache_read =
+          usageMetadata.cachedContentTokenCount > input_tokens
+            ? 0
+            : usageMetadata.cachedContentTokenCount;
       }
 
       const output_token_details: OutputTokenDetails = {};
@@ -1272,14 +1279,33 @@ export function getGeminiAPI(config?: GeminiAPIConfig): GoogleAIAPI {
     return undefined;
   }
 
+  function responseToGenerationData(
+    response: GoogleLLMResponse
+  ): GenerateContentResponseData | undefined {
+    return Array.isArray(response.data) && response.data[0]
+      ? response.data[0]
+      : response.data &&
+          (response.data as GenerateContentResponseData).candidates
+        ? (response.data as GenerateContentResponseData)
+        : undefined;
+  }
+
+  function responseToFinishReasonMetadata(
+    response: GoogleLLMResponse,
+    hasToolCalls: boolean
+  ) {
+    const finishReason =
+      responseToGenerationData(response)?.candidates?.[0]?.finishReason;
+    return toFinishReasonMetadata(
+      mapGeminiFinishReason(
+        typeof finishReason === "string" ? finishReason : undefined,
+        hasToolCalls
+      )
+    );
+  }
+
   function responseToGenerationInfo(response: GoogleLLMResponse) {
-    const data =
-      Array.isArray(response.data) && response.data[0]
-        ? response.data[0]
-        : response.data &&
-            (response.data as GenerateContentResponseData).candidates
-          ? (response.data as GenerateContentResponseData)
-          : undefined;
+    const data = responseToGenerationData(response);
     if (!data) {
       return {};
     }
@@ -1316,9 +1342,20 @@ export function getGeminiAPI(config?: GeminiAPIConfig): GoogleAIAPI {
   function responseToChatGeneration(
     response: GoogleLLMResponse
   ): ChatGenerationChunk {
+    const message = partToMessageChunk(responseToParts(response)[0]);
+    const finishMetadata = responseToFinishReasonMetadata(
+      response,
+      ((message as AIMessageChunk).tool_call_chunks?.length ?? 0) > 0
+    );
+    if (Object.keys(finishMetadata).length > 0) {
+      message.response_metadata = {
+        ...message.response_metadata,
+        ...finishMetadata,
+      };
+    }
     return new ChatGenerationChunk({
       text: responseToString(response),
-      message: partToMessageChunk(responseToParts(response)[0]),
+      message,
       generationInfo: responseToGenerationInfo(response),
     });
   }
@@ -1546,6 +1583,10 @@ export function getGeminiAPI(config?: GeminiAPIConfig): GoogleAIAPI {
       additional_kwargs: kwargs,
       response_metadata: {
         model_provider: "google-vertexai",
+        ...responseToFinishReasonMetadata(
+          response,
+          (combinedToolCalls.tool_calls?.length ?? 0) > 0
+        ),
       },
       usage_metadata,
       tool_calls: combinedToolCalls.tool_calls,
@@ -1955,29 +1996,76 @@ export function getGeminiAPI(config?: GeminiAPIConfig): GoogleAIAPI {
     return result;
   }
 
+  /**
+   * Checks whether the tools array contains a mix of server-side built-in
+   * tools (e.g. googleSearch, codeExecution) and function declarations.
+   * The Gemini API requires `toolConfig.includeServerSideToolInvocations`
+   * in that case, otherwise it returns HTTP 400.
+   * See https://ai.google.dev/gemini-api/docs/tool-combination
+   */
+  function mixesBuiltinAndFunctionTools(tools: GeminiTool[]): boolean {
+    let hasBuiltin = false;
+    let hasFunctionDeclarations = false;
+    for (const tool of tools) {
+      if (tool.functionDeclarations && tool.functionDeclarations.length > 0) {
+        hasFunctionDeclarations = true;
+      } else {
+        hasBuiltin = true;
+      }
+      if (hasBuiltin && hasFunctionDeclarations) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function formatToolConfig(
-    parameters: GoogleAIModelRequestParams
+    parameters: GoogleAIModelRequestParams,
+    tools?: GeminiTool[]
   ): GeminiRequest["toolConfig"] | undefined {
-    if (!parameters.tool_choice || typeof parameters.tool_choice !== "string") {
-      return undefined;
+    const needsServerSideToolInvocations =
+      tools && tools.length > 1 && mixesBuiltinAndFunctionTools(tools);
+
+    let config: GeminiRequest["toolConfig"] | undefined;
+
+    if (parameters.tool_choice && typeof parameters.tool_choice === "string") {
+      const mode = (() => {
+        switch (parameters.tool_choice) {
+          case "auto":
+            return "AUTO";
+          case "any":
+            return "ANY";
+          case "none":
+            return "NONE";
+          default:
+            return undefined;
+        }
+      })();
+
+      if (mode) {
+        config = {
+          functionCallingConfig: {
+            mode,
+            allowedFunctionNames: parameters.allowed_function_names,
+          },
+        };
+      } else {
+        // force tool choice to be a single function name in case of structured output
+        config = {
+          functionCallingConfig: {
+            mode: "ANY",
+            allowedFunctionNames: [parameters.tool_choice],
+          },
+        };
+      }
     }
 
-    if (["auto", "any", "none"].includes(parameters.tool_choice)) {
-      return {
-        functionCallingConfig: {
-          mode: parameters.tool_choice as "auto" | "any" | "none",
-          allowedFunctionNames: parameters.allowed_function_names,
-        },
-      };
+    if (needsServerSideToolInvocations) {
+      config = config ?? {};
+      config.includeServerSideToolInvocations = true;
     }
 
-    // force tool choice to be a single function name in case of structured output
-    return {
-      functionCallingConfig: {
-        mode: "any",
-        allowedFunctionNames: [parameters.tool_choice],
-      },
-    };
+    return config;
   }
 
   async function formatData(
@@ -1988,7 +2076,7 @@ export function getGeminiAPI(config?: GeminiAPIConfig): GoogleAIAPI {
     const contents = await formatContents(typedInput, parameters);
     const generationConfig = formatGenerationConfig(parameters);
     const tools = formatTools(parameters);
-    const toolConfig = formatToolConfig(parameters);
+    const toolConfig = formatToolConfig(parameters, tools);
     const safetySettings = formatSafetySettings(parameters);
     const systemInstruction = await formatSystemInstruction(typedInput);
 

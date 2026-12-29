@@ -1,9 +1,9 @@
-import { v4 as uuidv4 } from "uuid";
+import { v4 as uuidv4 } from "@langchain/core/utils/uuid";
 import { Mistral as MistralClient } from "@mistralai/mistralai";
 import {
   ChatCompletionRequest as MistralAIChatCompletionRequest,
   ChatCompletionRequestToolChoice as MistralAIToolChoice,
-  Messages as MistralAIMessage,
+  ChatCompletionRequestMessage as MistralAIMessage,
 } from "@mistralai/mistralai/models/components/chatcompletionrequest.js";
 import { ContentChunk as MistralAIContentChunk } from "@mistralai/mistralai/models/components/contentchunk.js";
 import { Tool as MistralAITool } from "@mistralai/mistralai/models/components/tool.js";
@@ -38,6 +38,8 @@ import type {
   FunctionDefinition,
 } from "@langchain/core/language_models/base";
 import { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager";
+import type { ChatModelStreamEvent } from "@langchain/core/language_models/event";
+import { convertMistralStream } from "./utils/stream_events.js";
 import {
   type BaseChatModelParams,
   BaseChatModel,
@@ -88,6 +90,30 @@ interface TokenUsage {
 }
 
 type ChatMistralAIToolType = MistralAIToolCall | MistralAITool | BindToolsInput;
+
+// Core reads `normalized_finish_reason` but no longer maps provider values.
+const NORMALIZED_FINISH_REASONS: Record<string, string> = {
+  stop: "stop",
+  length: "length",
+  max_tokens: "length",
+  model_length: "length",
+  tool_calls: "tool_call",
+  function_call: "tool_call",
+  content_filter: "content_filter",
+  error: "error",
+};
+
+function finishReasonFields(
+  finishReason: string | null | undefined
+): Record<string, string> {
+  if (!finishReason) return {};
+  return {
+    finishReason,
+    finish_reason: finishReason,
+    normalized_finish_reason:
+      NORMALIZED_FINISH_REASONS[finishReason] ?? "other",
+  };
+}
 
 export interface ChatMistralAICallOptions extends Omit<
   BaseLanguageModelCallOptions,
@@ -1219,8 +1245,13 @@ export class ChatMistralAI<
         text,
         message: mistralAIResponseToChatMessage(part, response?.usage),
       };
-      if (part.finishReason) {
-        generation.generationInfo = { finishReason: part.finishReason };
+      const generationInfo: Record<string, unknown> = {};
+      Object.assign(generationInfo, finishReasonFields(part.finishReason));
+      if (response?.model) {
+        generationInfo.model = response.model;
+      }
+      if (Object.keys(generationInfo).length > 0) {
+        generation.generationInfo = generationInfo;
       }
       generations.push(generation);
     }
@@ -1228,6 +1259,32 @@ export class ChatMistralAI<
       generations,
       llmOutput: { tokenUsage },
     };
+  }
+
+  async *_streamChatModelEvents(
+    messages: BaseMessage[],
+    options: this["ParsedCallOptions"],
+    _runManager?: CallbackManagerForLLMRun
+  ): AsyncGenerator<ChatModelStreamEvent> {
+    const mistralMessages = convertMessagesToMistralMessages(messages);
+    const params = this.invocationParams(options);
+    const input = { ...params, messages: mistralMessages };
+    const streamIterable = await this.completionWithRetry(input, true);
+    const shouldStreamUsage = this.streamUsage ?? options.streamUsage ?? true;
+    async function* extractData(
+      source: AsyncIterable<{ data: Record<string, unknown> }>,
+      signal?: AbortSignal
+    ) {
+      for await (const { data } of source) {
+        if (signal?.aborted) {
+          return;
+        }
+        yield data;
+      }
+    }
+    yield* convertMistralStream(extractData(streamIterable, options.signal), {
+      streamUsage: shouldStreamUsage,
+    });
   }
 
   async *_streamResponseChunks(
@@ -1273,10 +1330,15 @@ export class ChatMistralAI<
       if (Array.isArray(text)) {
         text = text[0].type === "text" ? text[0].text : "";
       }
+      const generationInfo: Record<string, unknown> = { ...newTokenIndices };
+      if (data?.model) {
+        generationInfo.model = data.model;
+      }
+      Object.assign(generationInfo, finishReasonFields(choice.finishReason));
       const generationChunk = new ChatGenerationChunk({
         message,
         text,
-        generationInfo: newTokenIndices,
+        generationInfo,
       });
       yield generationChunk;
       // oxlint-disable-next-line no-void
