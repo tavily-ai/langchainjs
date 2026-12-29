@@ -2,8 +2,11 @@ import { describe, test, expect } from "vitest";
 import {
   convertResponseContentToChatGenerationChunk,
   convertMessageContentToParts,
+  convertUsageMetadata,
   mapGenerateContentResultToChatResult,
+  omitRejectedThinkingBudget,
 } from "../utils/common.js";
+import { EmptyContentError } from "../utils/errors.js";
 import { AIMessage } from "@langchain/core/messages";
 import type {
   EnhancedGenerateContentResponse,
@@ -374,5 +377,207 @@ describe("Round-trip thinking content handling", () => {
     expect(roundTrippedParts[1]).toEqual({
       text: "The final answer is 7.",
     });
+  });
+});
+
+describe("Missing candidate content", () => {
+  test("mapGenerateContentResultToChatResult throws when a candidate has no content", () => {
+    const mockResponse = createMockResponse([
+      {
+        // Real Gemini responses omit `content` entirely when generation is
+        // cut short (e.g. a malformed function call); the SDK's type says
+        // it's required, but at runtime it isn't.
+        finishReason: "MALFORMED_FUNCTION_CALL" as FinishReason,
+        index: 0,
+        safetyRatings: [],
+      } as unknown as GenerateContentCandidate,
+    ]);
+
+    try {
+      mapGenerateContentResultToChatResult(mockResponse);
+      expect.fail("should have thrown");
+    } catch (e) {
+      expect(e).toBeInstanceOf(EmptyContentError);
+      expect((e as EmptyContentError).finishReason).toBe(
+        "MALFORMED_FUNCTION_CALL"
+      );
+    }
+  });
+
+  test("mapGenerateContentResultToChatResult throws when there are no candidates at all", () => {
+    const mockResponse: EnhancedGenerateContentResponse = {
+      candidates: [],
+      promptFeedback: { blockReason: "SAFETY" } as never,
+      text: () => "",
+      functionCall: () => undefined,
+      functionCalls: () => undefined,
+    };
+
+    try {
+      mapGenerateContentResultToChatResult(mockResponse);
+      expect.fail("should have thrown");
+    } catch (e) {
+      expect(e).toBeInstanceOf(EmptyContentError);
+      expect((e as EmptyContentError).blockReason).toBe("SAFETY");
+    }
+  });
+
+  test("convertResponseContentToChatGenerationChunk returns null when a candidate has no content (streaming)", () => {
+    const mockResponse = createMockResponse([
+      {
+        finishReason: "SAFETY" as FinishReason,
+        index: 0,
+        safetyRatings: [],
+      } as unknown as GenerateContentCandidate,
+    ]);
+
+    expect(() =>
+      convertResponseContentToChatGenerationChunk(mockResponse, { index: 0 })
+    ).not.toThrow();
+    expect(
+      convertResponseContentToChatGenerationChunk(mockResponse, { index: 0 })
+    ).toBeNull();
+  });
+});
+
+describe("finish reason metadata", () => {
+  const textParts = [{ text: "hi" }] as GoogleGenerativeAIPart[];
+  const callParts = [
+    { functionCall: { name: "search", args: { q: "x" } } },
+  ] as GoogleGenerativeAIPart[];
+
+  test.each([
+    ["STOP", textParts, "stop"],
+    ["MAX_TOKENS", textParts, "length"],
+    ["SAFETY", textParts, "refusal"],
+    ["MALFORMED_FUNCTION_CALL", textParts, "error"],
+    ["MALFORMED_RESPONSE", textParts, "error"],
+    ["SOMETHING_NEW", textParts, "other"],
+    ["STOP", callParts, "tool_call"],
+  ])("invoke maps %s", (finishReason, parts, normalized) => {
+    const result = mapGenerateContentResultToChatResult(
+      createMockResponse([
+        {
+          content: { role: "model", parts },
+          finishReason: finishReason as FinishReason,
+          index: 0,
+        },
+      ])
+    );
+    expect(result.generations[0].message.response_metadata).toEqual({
+      finish_reason: finishReason,
+      normalized_finish_reason: normalized,
+    });
+  });
+
+  test("legacy stream sets finish metadata only on the finishing chunk", () => {
+    const first = convertResponseContentToChatGenerationChunk(
+      createMockResponse([
+        { content: { role: "model", parts: textParts }, index: 0 },
+      ]),
+      { index: 0 }
+    );
+    const last = convertResponseContentToChatGenerationChunk(
+      createMockResponse([
+        {
+          content: { role: "model", parts: textParts },
+          finishReason: "MAX_TOKENS" as FinishReason,
+          index: 0,
+        },
+      ]),
+      { index: 1 }
+    );
+    expect(first?.message.response_metadata).toEqual({
+      model_provider: "google-genai",
+    });
+    expect(last?.message.response_metadata).toEqual({
+      model_provider: "google-genai",
+      finish_reason: "MAX_TOKENS",
+      normalized_finish_reason: "length",
+    });
+  });
+});
+
+describe("convertUsageMetadata", () => {
+  test("keeps cache_read within the prompt", () => {
+    const usage = convertUsageMetadata(
+      {
+        promptTokenCount: 53936,
+        cachedContentTokenCount: 24093,
+        candidatesTokenCount: 1591,
+        totalTokenCount: 55527,
+      },
+      "gemini-2.5-flash"
+    );
+    expect(usage.input_token_details?.cache_read).toBe(24093);
+  });
+
+  test("drops cache_read that exceeds the prompt", () => {
+    const usage = convertUsageMetadata(
+      {
+        promptTokenCount: 58700,
+        cachedContentTokenCount: 2916352,
+        candidatesTokenCount: 3776,
+        totalTokenCount: 62476,
+      },
+      "gemini-2.5-flash"
+    );
+    expect(usage.input_tokens).toBe(58700);
+    expect(usage.input_token_details?.cache_read).toBeUndefined();
+  });
+});
+
+describe("Gemini 2.5 reroute handling", () => {
+  const toolCallMessage = () =>
+    new AIMessage({
+      content: "",
+      tool_calls: [{ name: "get_weather", args: { city: "SF" }, id: "call_1" }],
+    });
+
+  test.each(["gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-pro-preview"])(
+    "adds a placeholder signature to unsigned tool calls for %s",
+    (model) => {
+      const parts = convertMessageContentToParts(
+        toolCallMessage(),
+        false,
+        [],
+        model
+      );
+      expect(parts[0]).toHaveProperty("thoughtSignature");
+    }
+  );
+
+  test.each([
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash-image",
+    "gemini-2.0-flash",
+  ])("leaves unsigned tool calls unchanged for %s", (model) => {
+    const parts = convertMessageContentToParts(
+      toolCallMessage(),
+      false,
+      [],
+      model
+    );
+    expect(parts[0]).not.toHaveProperty("thoughtSignature");
+  });
+
+  test("drops thinkingBudget 0 for gemini-2.5-flash", () => {
+    expect(
+      omitRejectedThinkingBudget("gemini-2.5-flash", { thinkingBudget: 0 })
+    ).toBeUndefined();
+    expect(
+      omitRejectedThinkingBudget("gemini-2.5-flash", {
+        thinkingBudget: 0,
+        includeThoughts: false,
+      })
+    ).toEqual({ includeThoughts: false });
+  });
+
+  test.each([
+    ["gemini-2.5-flash", { thinkingBudget: 1024 }],
+    ["gemini-2.5-flash-lite", { thinkingBudget: 0 }],
+    ["gemini-2.5-pro", { thinkingBudget: 128 }],
+  ])("keeps the thinking config for %s %o", (model, config) => {
+    expect(omitRejectedThinkingBudget(model, config)).toEqual(config);
   });
 });

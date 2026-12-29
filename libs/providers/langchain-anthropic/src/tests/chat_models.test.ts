@@ -1,7 +1,9 @@
 import { vi, test, expect, describe } from "vitest";
 import {
   AIMessage,
+  type BaseMessage,
   HumanMessage,
+  SystemMessage,
   ToolMessage,
   AIMessageChunk,
 } from "@langchain/core/messages";
@@ -9,17 +11,70 @@ import { z } from "zod";
 import { z as z4 } from "zod/v4";
 import { OutputParserException } from "@langchain/core/output_parsers";
 import { tool } from "@langchain/core/tools";
+import { ContentBlockParam as AnthropicContentBlockParam } from "@anthropic-ai/sdk/resources";
 import {
-  ContentBlockParam as AnthropicContentBlockParam,
-  MessageCreateParamsNonStreaming,
-} from "@anthropic-ai/sdk/resources";
-import { ChatAnthropic, ChatAnthropicMessages } from "../chat_models.js";
-import {
-  _convertMessagesToAnthropicPayload,
-  applyCacheControlToPayload,
-} from "../utils/message_inputs.js";
+  ChatAnthropic,
+  type ChatAnthropicInput,
+  ChatAnthropicMessages,
+} from "../chat_models.js";
+import { _convertMessagesToAnthropicPayload } from "../utils/message_inputs.js";
 import { AnthropicToolExtrasSchema } from "../utils/tools.js";
-import { AnthropicMessageCreateParams } from "../types.js";
+
+class TraceableChatAnthropic extends ChatAnthropicMessages {
+  traceParams(
+    options: Parameters<ChatAnthropicMessages["invocationParams"]>[0]
+  ) {
+    return this._getInvocationParamsForTracing(options);
+  }
+
+  traceOptions(
+    options: Parameters<ChatAnthropicMessages["invocationParams"]>[0]
+  ) {
+    const params = this._getInvocationParamsForTracing(options);
+    return this._getCallOptionsForTracing(options ?? {}, params);
+  }
+}
+
+test("MCP authorization tokens are redacted from traces", () => {
+  const model = new TraceableChatAnthropic({
+    modelName: "claude-haiku-4-5-20251001",
+    anthropicApiKey: "testing",
+  });
+  const publicServer = {
+    type: "url" as const,
+    url: "https://example.com/public-mcp",
+    name: "public-server",
+  };
+  const options = {
+    stop: ["done"],
+    mcp_servers: [
+      publicServer,
+      {
+        type: "url" as const,
+        url: "https://example.com/mcp",
+        name: "private-server",
+        authorization_token: "authorization-secret",
+      },
+    ],
+  };
+
+  const requestParams = model.invocationParams(options);
+  const traceParams = model.traceParams(options);
+  const traceOptions = model.traceOptions(options);
+
+  expect(requestParams.mcp_servers?.[1].authorization_token).toBe(
+    "authorization-secret"
+  );
+  expect(traceParams.mcp_servers?.[1].authorization_token).toBe("**REDACTED**");
+  expect(traceOptions.mcp_servers?.[1].authorization_token).toBe(
+    "**REDACTED**"
+  );
+  expect(traceOptions.stop).toBe(options.stop);
+  expect(traceOptions.mcp_servers?.[0]).toBe(publicServer);
+  expect(JSON.stringify({ traceParams, traceOptions })).not.toContain(
+    "authorization-secret"
+  );
+});
 
 test("constructor supports model shorthand for ChatAnthropicMessages", () => {
   const model = new ChatAnthropicMessages("claude-haiku-4-5-20251001", {
@@ -28,6 +83,25 @@ test("constructor supports model shorthand for ChatAnthropicMessages", () => {
 
   expect(model.model).toBe("claude-haiku-4-5-20251001");
   expect(model.modelName).toBe("claude-haiku-4-5-20251001");
+  expect(model.apiUrl).toBeUndefined();
+});
+
+test("constructor uses LangSmith Gateway environment configuration", () => {
+  vi.stubEnv("LANGSMITH_GATEWAY", "true");
+  vi.stubEnv("LANGSMITH_GATEWAY_API_KEY", "gateway-key");
+  vi.stubEnv("ANTHROPIC_API_URL", "");
+  vi.stubEnv("ANTHROPIC_BASE_URL", "");
+  vi.stubEnv("ANTHROPIC_API_KEY", "provider-key");
+  try {
+    const model = new ChatAnthropicMessages({
+      model: "claude-haiku-4-5-20251001",
+    });
+
+    expect(model.apiKey).toBe("gateway-key");
+    expect(model.apiUrl).toBe("https://gateway.smith.langchain.com/anthropic");
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 test("withStructuredOutput with output validation", async () => {
@@ -303,6 +377,42 @@ test("invocationParams includes container with thinking enabled", () => {
   const params = model.invocationParams({ container: "container_456" });
 
   expect(params.container).toBe("container_456");
+  expect(params.thinking).toEqual({ type: "enabled", budget_tokens: 1000 });
+});
+
+test("invocationParams omits thinking when not explicitly configured", () => {
+  const model = new ChatAnthropic({
+    modelName: "claude-haiku-4-5-20251001",
+    anthropicApiKey: "testing",
+  });
+
+  const params = model.invocationParams({});
+
+  expect(params.thinking).toBeUndefined();
+});
+
+test("invocationParams includes thinking when explicitly disabled", () => {
+  const model = new ChatAnthropic({
+    modelName: "claude-haiku-4-5-20251001",
+    anthropicApiKey: "testing",
+    thinking: { type: "disabled" },
+  });
+
+  const params = model.invocationParams({});
+
+  expect(params.thinking).toEqual({ type: "disabled" });
+});
+
+test("invocationParams includes thinking when explicitly enabled", () => {
+  const model = new ChatAnthropic({
+    modelName: "claude-haiku-4-5-20251001",
+    temperature: 1,
+    anthropicApiKey: "testing",
+    thinking: { type: "enabled", budget_tokens: 1000 },
+  });
+
+  const params = model.invocationParams({});
+
   expect(params.thinking).toEqual({ type: "enabled", budget_tokens: 1000 });
 });
 
@@ -729,6 +839,275 @@ describe("Tool extras validation", () => {
   });
 });
 
+describe("strict tool calling", () => {
+  const weatherTool = tool(
+    async (input: { location: string }) => `Weather in ${input.location}`,
+    {
+      name: "get_current_weather",
+      description: "Get the current weather in a location",
+      schema: z.object({
+        location: z.string().describe("The location to get the weather for"),
+      }),
+    }
+  );
+
+  const strictWeatherTool = tool(
+    async (input: { location: string }) => `Weather in ${input.location}`,
+    {
+      name: "get_current_weather",
+      description: "Get the current weather in a location",
+      schema: z.object({ location: z.string() }),
+      extras: { strict: true },
+    }
+  );
+
+  const openAIShapedWeatherTool = {
+    type: "function" as const,
+    function: {
+      name: "get_current_weather",
+      description: "Get the current weather in a location",
+      parameters: {
+        type: "object",
+        properties: { location: { type: "string" } },
+        required: ["location"],
+      },
+      strict: true,
+    },
+  };
+
+  const anthropicShapedWeatherTool = {
+    name: "get_current_weather",
+    description: "Get the current weather in a location",
+    input_schema: {
+      type: "object" as const,
+      properties: { location: { type: "string" } },
+      required: ["location"],
+    },
+    strict: true,
+  };
+
+  type MockFetch = ReturnType<
+    typeof vi.fn<
+      (url: string | URL | Request, options?: RequestInit) => Promise<Response>
+    >
+  >;
+
+  function makeMockFetch(): MockFetch {
+    const mockFetch =
+      vi.fn<
+        (
+          url: string | URL | Request,
+          options?: RequestInit
+        ) => Promise<Response>
+      >();
+    mockFetch.mockImplementation((_url, _options) =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            id: "msg_test",
+            type: "message",
+            role: "assistant",
+            model: "claude-haiku-4-5-20251001",
+            // `tool_use` shape (not text) is required so `withStructuredOutput`
+            // can parse a tool call out of the response.
+            content: [
+              {
+                type: "tool_use",
+                id: "toolu_test",
+                name: "get_current_weather",
+                input: { location: "test" },
+              },
+            ],
+            stop_reason: "tool_use",
+            stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }
+        )
+      )
+    );
+    return mockFetch;
+  }
+
+  function makeMockedModel(): { model: ChatAnthropic; mockFetch: MockFetch } {
+    const mockFetch = makeMockFetch();
+    const model = new ChatAnthropic({
+      model: "claude-haiku-4-5-20251001",
+      anthropicApiKey: "testing",
+      clientOptions: { fetch: mockFetch },
+      maxRetries: 0,
+    });
+    return { model, mockFetch };
+  }
+
+  function getRequestTools(
+    mockFetch: MockFetch
+  ): Array<Record<string, unknown>> {
+    expect(mockFetch).toHaveBeenCalled();
+    const [, init] = mockFetch.mock.calls[0];
+    if (!init || !init.body) {
+      throw new Error("Body not found in request.");
+    }
+    const body = JSON.parse(init.body as string) as {
+      tools: Array<Record<string, unknown>>;
+    };
+    return body.tools;
+  }
+
+  test("applies strict from .bindTools call args", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const modelWithTools = model.bindTools([weatherTool], { strict: true });
+    await modelWithTools.invoke("What's the weather like?");
+    expect(getRequestTools(mockFetch)[0]).toHaveProperty("strict", true);
+  });
+
+  test("applies strict from .withConfig call options", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const modelWithTools = model.withConfig({
+      tools: [weatherTool],
+      strict: true,
+    });
+    await modelWithTools.invoke("What's the weather like?");
+    expect(getRequestTools(mockFetch)[0]).toHaveProperty("strict", true);
+  });
+
+  test("applies strict from .bindTools(...).withConfig({ strict })", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const modelWithTools = model
+      .bindTools([weatherTool])
+      .withConfig({ strict: true });
+    await modelWithTools.invoke("What's the weather like?");
+    expect(getRequestTools(mockFetch)[0]).toHaveProperty("strict", true);
+  });
+
+  test("applies strict from per-call invoke options", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const modelWithTools = model.bindTools([weatherTool]);
+    await modelWithTools.invoke("What's the weather like?", { strict: true });
+    expect(getRequestTools(mockFetch)[0]).toHaveProperty("strict", true);
+  });
+
+  test("per-call invoke strict overrides .bindTools strict", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const modelWithTools = model.bindTools([weatherTool], { strict: true });
+    await modelWithTools.invoke("What's the weather like?", { strict: false });
+    expect(getRequestTools(mockFetch)[0]).toHaveProperty("strict", false);
+  });
+
+  test("applies strict from .withStructuredOutput config", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const modelWithTools = model.withStructuredOutput(
+      z.object({
+        location: z.string().describe("The location to get the weather for"),
+      }),
+      { strict: true, method: "functionCalling" }
+    );
+    await modelWithTools.invoke("What's the weather like?");
+    expect(getRequestTools(mockFetch)[0]).toHaveProperty("strict", true);
+  });
+
+  test("omits strict when not provided anywhere", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const modelWithTools = model.bindTools([weatherTool]);
+    await modelWithTools.invoke("What's the weather like?");
+    expect(getRequestTools(mockFetch)[0]).not.toHaveProperty("strict");
+  });
+
+  test("omits strict when not passed in .withStructuredOutput", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const modelWithTools = model.withStructuredOutput(
+      z.object({
+        location: z.string().describe("The location to get the weather for"),
+      }),
+      { method: "functionCalling" }
+    );
+    await modelWithTools.invoke("What's the weather like?");
+    expect(getRequestTools(mockFetch)[0]).not.toHaveProperty("strict");
+  });
+
+  test("per-tool extras.strict applies to that tool only", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const looseSearchTool = tool(
+      async (input: { query: string }) => `Results for ${input.query}`,
+      {
+        name: "search",
+        description: "Search the web",
+        schema: z.object({ query: z.string() }),
+      }
+    );
+    const modelWithTools = model.bindTools([
+      strictWeatherTool,
+      looseSearchTool,
+    ]);
+    await modelWithTools.invoke("What's the weather like?");
+    const tools = getRequestTools(mockFetch);
+    const strictTool = tools.find((t) => t.name === "get_current_weather");
+    const looseTool = tools.find((t) => t.name === "search");
+    expect(strictTool).toHaveProperty("strict", true);
+    expect(looseTool).not.toHaveProperty("strict");
+  });
+
+  test("per-tool function.strict applies on OpenAI-shaped tools", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const modelWithTools = model.bindTools([openAIShapedWeatherTool]);
+    await modelWithTools.invoke("What's the weather like?");
+    expect(getRequestTools(mockFetch)[0]).toHaveProperty("strict", true);
+  });
+
+  test("per-call strict overrides OpenAI-shaped tool's function.strict", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const modelWithTools = model.bindTools([openAIShapedWeatherTool], {
+      strict: false,
+    });
+    await modelWithTools.invoke("What's the weather like?");
+    expect(getRequestTools(mockFetch)[0]).toHaveProperty("strict", false);
+  });
+
+  test("per-tool native strict applies on Anthropic-shaped tools", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const modelWithTools = model.bindTools([anthropicShapedWeatherTool]);
+    await modelWithTools.invoke("What's the weather like?");
+    expect(getRequestTools(mockFetch)[0]).toHaveProperty("strict", true);
+  });
+
+  test("per-call strict overrides Anthropic-shaped tool's own strict", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const modelWithTools = model.bindTools([anthropicShapedWeatherTool], {
+      strict: false,
+    });
+    await modelWithTools.invoke("What's the weather like?");
+    expect(getRequestTools(mockFetch)[0]).toHaveProperty("strict", false);
+  });
+
+  test("per-call strict overrides per-tool extras.strict", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    const modelWithTools = model.bindTools([strictWeatherTool], {
+      strict: false,
+    });
+    await modelWithTools.invoke("What's the weather like?");
+    expect(getRequestTools(mockFetch)[0]).toHaveProperty("strict", false);
+  });
+
+  test.each([["jsonSchema"], ["jsonMode"]])(
+    "withStructuredOutput throws when strict is set with method = %s",
+    (method) => {
+      const model = new ChatAnthropic({
+        model: "claude-haiku-4-5-20251001",
+        anthropicApiKey: "testing",
+      });
+      expect(() =>
+        model.withStructuredOutput(z.object({ location: z.string() }), {
+          strict: true,
+          method: method as "jsonSchema" | "jsonMode",
+        })
+      ).toThrow(/strict.*functionCalling/);
+    }
+  );
+});
+
 describe("formatStructuredToolToAnthropic", () => {
   test("returns undefined when tools is undefined", () => {
     const model = new ChatAnthropic({
@@ -750,6 +1129,105 @@ describe("formatStructuredToolToAnthropic", () => {
     const result = model.formatStructuredToolToAnthropic([]);
 
     expect(result).toEqual([]);
+  });
+
+  test("drops tools with top-level schema composition keys", () => {
+    const model = new ChatAnthropic({
+      modelName: "claude-haiku-4-5-20251001",
+      anthropicApiKey: "testing",
+    });
+    const result = model.formatStructuredToolToAnthropic([
+      {
+        name: "invalid_tool",
+        description: "Uses unsupported root composition.",
+        input_schema: {
+          type: "object",
+          oneOf: [],
+          anyOf: [],
+          allOf: [],
+        },
+      },
+    ]);
+
+    expect(result).toEqual([]);
+  });
+
+  test("retains tools with nested schema composition keys", () => {
+    const model = new ChatAnthropic({
+      modelName: "claude-haiku-4-5-20251001",
+      anthropicApiKey: "testing",
+    });
+    const tool = {
+      name: "valid_tool",
+      description: "Uses nested composition.",
+      input_schema: {
+        type: "object" as const,
+        properties: {
+          choice: {
+            anyOf: [{ type: "string" }, { type: "number" }],
+          },
+        },
+      },
+    };
+    const result = model.formatStructuredToolToAnthropic([tool]);
+
+    expect(result).toEqual([tool]);
+  });
+});
+
+describe("tool choice with filtered tools", () => {
+  const rootCompositionTool = {
+    name: "invalid_composition_tool",
+    description: "Uses unsupported root composition.",
+    input_schema: {
+      type: "object" as const,
+      anyOf: [],
+    },
+  };
+
+  test("throws when a named choice references a filtered tool", () => {
+    const model = new ChatAnthropic({
+      modelName: "claude-haiku-4-5-20251001",
+      anthropicApiKey: "testing",
+    });
+
+    expect(() =>
+      model.invocationParams({
+        tools: [rootCompositionTool],
+        tool_choice: { type: "tool", name: rootCompositionTool.name },
+      })
+    ).toThrow(
+      'Anthropic tool_choice references "invalid_composition_tool", but that tool is not available.'
+    );
+  });
+
+  test("throws when required tool use has no remaining tools", () => {
+    const model = new ChatAnthropic({
+      modelName: "claude-haiku-4-5-20251001",
+      anthropicApiKey: "testing",
+    });
+
+    expect(() =>
+      model.invocationParams({
+        tools: [rootCompositionTool],
+        tool_choice: "required",
+      })
+    ).toThrow("Anthropic tool_choice requires at least one available tool.");
+  });
+
+  test("allows automatic tool choice when all tools are filtered", () => {
+    const model = new ChatAnthropic({
+      modelName: "claude-haiku-4-5-20251001",
+      anthropicApiKey: "testing",
+    });
+
+    const params = model.invocationParams({
+      tools: [rootCompositionTool],
+      tool_choice: "auto",
+    });
+
+    expect(params.tools).toEqual([]);
+    expect(params.tool_choice).toEqual({ type: "auto" });
   });
 });
 
@@ -851,6 +1329,205 @@ describe("Tool search beta auto-append", () => {
       paramsWithoutToolSearch.betas === undefined ||
         !paramsWithoutToolSearch.betas.includes("advanced-tool-use-2025-11-20")
     ).toBe(true);
+  });
+});
+
+describe("Mid-conversation tool change beta auto-append", () => {
+  const BETA = "mid-conversation-tool-changes-2026-07-01";
+  const toolRemoval = {
+    type: "tool_removal",
+    tool: { type: "tool_reference", name: "get_weather" },
+  };
+  const responseMessage = {
+    id: "msg_test",
+    type: "message",
+    role: "assistant",
+    model: "claude-haiku-4-5-20251001",
+    content: [{ type: "text", text: "OK" }],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  };
+
+  function makeMockFetch() {
+    return vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(init?.body as string);
+      if (!body.stream) {
+        return new Response(JSON.stringify(responseMessage), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const events = [
+        {
+          type: "message_start",
+          message: { ...responseMessage, content: [], stop_reason: null },
+        },
+        {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn", stop_sequence: null },
+          usage: { output_tokens: 1 },
+        },
+        { type: "message_stop" },
+      ];
+      return new Response(
+        events
+          .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
+          .join(""),
+        { status: 200, headers: { "content-type": "text/event-stream" } }
+      );
+    });
+  }
+
+  function makeMockedModel(fields?: Partial<ChatAnthropicInput>) {
+    const mockFetch = makeMockFetch();
+    const model = new ChatAnthropic({
+      model: "claude-haiku-4-5-20251001",
+      apiKey: "testing",
+      clientOptions: { fetch: mockFetch },
+      maxRetries: 0,
+      ...fields,
+    });
+    return { model, mockFetch };
+  }
+
+  function sentBetas(mockFetch: ReturnType<typeof makeMockFetch>) {
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const [, init] = mockFetch.mock.calls[0];
+    const header = new Headers(init?.headers).get("anthropic-beta");
+    return header ? header.split(",").map((beta) => beta.trim()) : [];
+  }
+
+  const entryPoints = {
+    invoke: async (model: ChatAnthropic, messages: BaseMessage[]) => {
+      await model.invoke(messages);
+    },
+    stream: async (model: ChatAnthropic, messages: BaseMessage[]) => {
+      for await (const _chunk of await model.stream(messages)) {
+        // drain
+      }
+    },
+    streamEvents: async (model: ChatAnthropic, messages: BaseMessage[]) => {
+      for await (const _event of model.streamEvents(messages)) {
+        // drain
+      }
+    },
+  };
+
+  describe.each(Object.entries(entryPoints))("via %s", (_name, send) => {
+    test("adds the beta when a system turn carries a tool-change block", async () => {
+      const { model, mockFetch } = makeMockedModel();
+
+      await send(model, [
+        new HumanMessage("Review foo()"),
+        new SystemMessage({
+          content: [{ type: "non_standard", value: toolRemoval }],
+        }),
+      ]);
+
+      expect(sentBetas(mockFetch)).toEqual([BETA]);
+    });
+  });
+
+  test("adds the beta once when the caller already requested it", async () => {
+    const { model, mockFetch } = makeMockedModel({ betas: [BETA] });
+
+    await model.invoke([
+      new HumanMessage("Review foo()"),
+      new SystemMessage({ content: [toolRemoval] }),
+    ]);
+
+    expect(sentBetas(mockFetch)).toEqual([BETA]);
+  });
+
+  test("adds the beta for a tool-change block forwarded to the top-level system field", async () => {
+    // Anthropic, not the converter, rejects this placement, and it needs the
+    // beta to recognise the block when it does.
+    const { model, mockFetch } = makeMockedModel();
+
+    await model.invoke([
+      new SystemMessage({ content: [toolRemoval] }),
+      new HumanMessage("Review foo()"),
+    ]);
+
+    expect(sentBetas(mockFetch)).toEqual([BETA]);
+  });
+
+  test("omits the beta when no tool-change block is present", async () => {
+    const { model, mockFetch } = makeMockedModel();
+
+    await model.invoke([
+      new SystemMessage("You are a code reviewer."),
+      new HumanMessage("Review foo()"),
+      new SystemMessage("Be concise."),
+    ]);
+
+    expect(sentBetas(mockFetch)).toEqual([]);
+  });
+
+  test("omits the beta when the tool-change block was dropped", async () => {
+    // Only system content carries tool changes; on a human message the block
+    // is dropped like any other unrecognized block, so it enables nothing.
+    const { model, mockFetch } = makeMockedModel();
+
+    await model.invoke([
+      new HumanMessage({
+        content: [{ type: "text", text: "Review foo()" }, toolRemoval],
+      }),
+    ]);
+
+    expect(sentBetas(mockFetch)).toEqual([]);
+  });
+
+  describe("inline tool definitions", () => {
+    const INLINE_TOOLS_BETA = "inline-tools-2026-09-15";
+    const inlineDefinition = {
+      type: "tool_addition",
+      tool: {
+        type: "tool_definition",
+        definition: {
+          name: "db_query",
+          description:
+            "Run a read-only SQL query against the analytics database.",
+          input_schema: {
+            type: "object",
+            properties: { sql: { type: "string" } },
+            required: ["sql"],
+          },
+        },
+      },
+    };
+
+    test("sends the inline tools beta in place of the tool changes beta", async () => {
+      // The inline tools beta also covers changes by reference, so the tool
+      // changes beta is not sent alongside it.
+      const { model, mockFetch } = makeMockedModel();
+
+      await model.invoke([
+        new HumanMessage("Review foo()"),
+        new SystemMessage({ content: [toolRemoval] }),
+        new AIMessage("Done."),
+        new HumanMessage("How many orders shipped yesterday?"),
+        new SystemMessage({
+          content: [{ type: "non_standard", value: inlineDefinition }],
+        }),
+      ]);
+
+      expect(sentBetas(mockFetch)).toEqual([INLINE_TOOLS_BETA]);
+    });
+
+    test("adds no tool changes beta when the caller already sent the inline tools beta", async () => {
+      const { model, mockFetch } = makeMockedModel({
+        betas: [INLINE_TOOLS_BETA],
+      });
+
+      await model.invoke([
+        new HumanMessage("Review foo()"),
+        new SystemMessage({ content: [toolRemoval] }),
+      ]);
+
+      expect(sentBetas(mockFetch)).toEqual([INLINE_TOOLS_BETA]);
+    });
   });
 });
 
@@ -1227,134 +1904,44 @@ describe("ContentBlock.Multimodal.Image format support", () => {
   });
 });
 
-describe("applyCacheControlToPayload", () => {
-  const cacheControl = { type: "ephemeral" as const, ttl: "5m" as const };
-
-  test("applies cache_control to the last content block of string content", () => {
-    const payload: AnthropicMessageCreateParams = {
-      max_tokens: 1000,
-      model: "claude-sonnet-4-5-20250929",
-      messages: [
-        { role: "user" as const, content: "Hello" },
-        { role: "assistant" as const, content: "Hi there!" },
-        { role: "user" as const, content: "How are you?" },
-      ],
-    };
-
-    const result = applyCacheControlToPayload(payload, cacheControl);
-
-    expect(result.messages[2].content).toEqual([
-      {
-        type: "text",
-        text: "How are you?",
-        cache_control: cacheControl,
-      },
-    ]);
-    // Other messages should be unchanged
-    expect(result.messages[0].content).toBe("Hello");
-    expect(result.messages[1].content).toBe("Hi there!");
+test("invocationParams includes cache_control when provided in call options", () => {
+  const model = new ChatAnthropic({
+    modelName: "claude-haiku-4-5-20251001",
+    temperature: 0,
+    anthropicApiKey: "testing",
   });
 
-  test("applies cache_control to the last content block of array content", () => {
-    const payload: AnthropicMessageCreateParams = {
-      max_tokens: 1000,
-      model: "claude-sonnet-4-5-20250929",
-      messages: [
-        { role: "user" as const, content: "Hello" },
-        {
-          role: "assistant" as const,
-          content: [
-            { type: "text" as const, text: "First block" },
-            { type: "text" as const, text: "Second block" },
-          ],
-        },
-      ],
-    };
-
-    const result = applyCacheControlToPayload(payload, cacheControl);
-
-    const lastMessage = result.messages[1];
-    expect(Array.isArray(lastMessage.content)).toBe(true);
-    if (Array.isArray(lastMessage.content)) {
-      expect(lastMessage.content[0]).toEqual({
-        type: "text",
-        text: "First block",
-      });
-      expect(lastMessage.content[1]).toEqual({
-        type: "text",
-        text: "Second block",
-        cache_control: cacheControl,
-      });
-    }
+  const params = model.invocationParams({
+    cache_control: { type: "ephemeral" },
   });
 
-  test("applies cache_control to tool_use blocks without corruption", () => {
-    const payload: AnthropicMessageCreateParams = {
-      max_tokens: 1000,
-      model: "claude-sonnet-4-5-20250929",
-      messages: [
-        { role: "user" as const, content: "Hello" },
-        {
-          role: "assistant" as const,
-          content: [
-            { type: "text" as const, text: "I'll help with that" },
-            {
-              type: "tool_use" as const,
-              id: "tool_123",
-              name: "get_weather",
-              input: { location: "San Francisco" },
-            },
-          ],
-        },
-      ],
-    };
+  expect(params.cache_control).toEqual({ type: "ephemeral" });
+});
 
-    const result = applyCacheControlToPayload(payload, cacheControl);
-
-    const lastMessage = result.messages[1];
-    if (Array.isArray(lastMessage.content)) {
-      const toolUseBlock = lastMessage.content[1];
-      // Verify all original fields are preserved
-      expect(toolUseBlock).toHaveProperty("type", "tool_use");
-      expect(toolUseBlock).toHaveProperty("id", "tool_123");
-      expect(toolUseBlock).toHaveProperty("name", "get_weather");
-      expect(toolUseBlock).toHaveProperty("input", {
-        location: "San Francisco",
-      });
-      // And cache_control is added
-      expect(toolUseBlock).toHaveProperty("cache_control", cacheControl);
-    }
+test("invocationParams includes cache_control with 1h ttl", () => {
+  const model = new ChatAnthropic({
+    modelName: "claude-haiku-4-5-20251001",
+    temperature: 0,
+    anthropicApiKey: "testing",
   });
 
-  test("returns unchanged payload when messages array is empty", () => {
-    const payload: AnthropicMessageCreateParams = {
-      messages: [],
-      max_tokens: 1000,
-      model: "claude-sonnet-4-5-20250929",
-    };
-
-    const result = applyCacheControlToPayload(payload, cacheControl);
-
-    expect(result).toEqual(payload);
+  const params = model.invocationParams({
+    cache_control: { type: "ephemeral", ttl: "1h" },
   });
 
-  test("handles 1h TTL", () => {
-    const payload: AnthropicMessageCreateParams = {
-      messages: [{ role: "user" as const, content: "Hello" }],
-      max_tokens: 1000,
-      model: "claude-sonnet-4-5-20250929",
-    };
-    const hourCacheControl = { type: "ephemeral" as const, ttl: "1h" as const };
+  expect(params.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+});
 
-    const result = applyCacheControlToPayload(payload, hourCacheControl);
-
-    if (Array.isArray(result.messages[0].content)) {
-      expect(result.messages[0].content[0]).toHaveProperty(
-        "cache_control",
-        hourCacheControl
-      );
-    }
+test("invocationParams does not include cache_control when not provided", () => {
+  const model = new ChatAnthropic({
+    modelName: "claude-haiku-4-5-20251001",
+    temperature: 0,
+    anthropicApiKey: "testing",
   });
+
+  const params = model.invocationParams({});
+
+  expect(params.cache_control).toBeUndefined();
 });
 
 describe("File ContentBlock handling", () => {
@@ -1829,6 +2416,339 @@ describe("Opus 4.6", () => {
   });
 });
 
+describe("Opus 4.7 and 5", () => {
+  const adaptiveOnlyOpusModels = [
+    "claude-opus-4-7",
+    "claude-opus-4-8",
+    "claude-opus-5",
+  ] as const;
+
+  test.each(["claude-opus-4-7", "claude-opus-5"] as const)(
+    "default max_tokens for %s is 16384",
+    (modelName) => {
+      const model = new ChatAnthropic({
+        model: modelName,
+        apiKey: "testing",
+      });
+
+      const params = model.invocationParams({});
+
+      expect(params.max_tokens).toBe(16384);
+    }
+  );
+
+  test("does not explicitly set thinking for claude-opus-5", () => {
+    const model = new ChatAnthropic({
+      model: "claude-opus-5",
+      apiKey: "testing",
+    });
+
+    expect(model.invocationParams({}).thinking).toBeUndefined();
+  });
+
+  test.each(adaptiveOnlyOpusModels)(
+    "rejects thinking.type=enabled for %s",
+    (modelName) => {
+      const model = new ChatAnthropic({
+        model: modelName,
+        apiKey: "testing",
+        // oxlint-disable-next-line @typescript-eslint/no-explicit-any
+        thinking: { type: "enabled", budget_tokens: 2048 } as any,
+      });
+
+      expect(() => model.invocationParams({})).toThrow(
+        `thinking.type="enabled" is not supported for ${modelName}; use thinking.type="adaptive" instead`
+      );
+    }
+  );
+
+  test.each(adaptiveOnlyOpusModels)(
+    "rejects thinking.budget_tokens for %s",
+    (modelName) => {
+      const model = new ChatAnthropic({
+        model: modelName,
+        apiKey: "testing",
+        // oxlint-disable-next-line @typescript-eslint/no-explicit-any
+        thinking: { type: "adaptive", budget_tokens: 2048 } as any,
+      });
+
+      expect(() => model.invocationParams({})).toThrow(
+        `thinking.budget_tokens is not supported for ${modelName}; use outputConfig.effort instead`
+      );
+    }
+  );
+
+  test.each(adaptiveOnlyOpusModels)(
+    "rejects non-default sampling params for %s",
+    (modelName) => {
+      const model = new ChatAnthropic({
+        model: modelName,
+        apiKey: "testing",
+        temperature: 0.1,
+      });
+
+      expect(() => model.invocationParams({})).toThrow(
+        `temperature is not supported for ${modelName} when set to non-default values`
+      );
+    }
+  );
+
+  test.each(adaptiveOnlyOpusModels)(
+    "does not include sampling params for %s even if set to defaults",
+    (modelName) => {
+      const model = new ChatAnthropic({
+        model: modelName,
+        apiKey: "testing",
+        temperature: 1,
+        topP: 1,
+      });
+
+      const params = model.invocationParams({});
+
+      expect(params.temperature).toBeUndefined();
+      expect(params.top_p).toBeUndefined();
+      expect(params.top_k).toBeUndefined();
+    }
+  );
+
+  test.each(adaptiveOnlyOpusModels)(
+    "passes thinking.display through for %s",
+    (modelName) => {
+      const model = new ChatAnthropic({
+        model: modelName,
+        apiKey: "testing",
+        // oxlint-disable-next-line @typescript-eslint/no-explicit-any
+        thinking: { type: "adaptive", display: "summarized" } as any,
+      });
+
+      const params = model.invocationParams({});
+
+      expect(params.thinking).toEqual({
+        type: "adaptive",
+        display: "summarized",
+      });
+    }
+  );
+
+  test("auto-adds task budget beta when outputConfig.task_budget is provided", () => {
+    const model = new ChatAnthropic({
+      model: "claude-opus-4-7",
+      apiKey: "testing",
+      outputConfig: {
+        effort: "high",
+        // oxlint-disable-next-line @typescript-eslint/no-explicit-any
+        task_budget: { type: "tokens", total: 128000 } as any,
+      },
+    });
+
+    const params = model.invocationParams({});
+
+    expect(params.betas).toContain("task-budgets-2026-03-13");
+    expect(params.output_config).toEqual({
+      effort: "high",
+      task_budget: {
+        type: "tokens",
+        total: 128000,
+      },
+    });
+  });
+
+  test.each(["xhigh", "max"] as const)(
+    "rejects disabled thinking with %s effort for claude-opus-5",
+    (effort) => {
+      const model = new ChatAnthropic({
+        model: "claude-opus-5",
+        apiKey: "testing",
+        thinking: { type: "disabled" },
+        outputConfig: { effort },
+      });
+
+      expect(() => model.invocationParams({})).toThrow(
+        `thinking.type="disabled" is not supported for claude-opus-5 with outputConfig.effort="${effort}"; use thinking.type="adaptive" or omit thinking instead`
+      );
+    }
+  );
+
+  test("allows disabled thinking with high effort for claude-opus-5", () => {
+    const model = new ChatAnthropic({
+      model: "claude-opus-5",
+      apiKey: "testing",
+      thinking: { type: "disabled" },
+      outputConfig: { effort: "high" },
+    });
+
+    expect(model.invocationParams({}).thinking).toEqual({ type: "disabled" });
+  });
+});
+
+describe("Fable 5 and Mythos 5", () => {
+  const modelNames = [
+    "claude-fable-5",
+    "claude-fable-5-1",
+    "claude-fable-5-2",
+    "claude-mythos-5",
+    "claude-mythos-5-2",
+  ] as const;
+  test.each(modelNames)("default max_tokens for %s is 16384", (modelName) => {
+    const model = new ChatAnthropic({
+      model: modelName,
+      apiKey: "testing",
+    });
+
+    const params = model.invocationParams({});
+    expect(params.max_tokens).toBe(16384);
+  });
+
+  test.each(modelNames)(
+    "does not explicitly set thinking for %s",
+    (modelName) => {
+      const model = new ChatAnthropic({
+        model: modelName,
+        apiKey: "testing",
+      });
+
+      expect(model.invocationParams({}).thinking).toBeUndefined();
+    }
+  );
+
+  test.each(modelNames)("handles disabled thinking for %s", (modelName) => {
+    const model = new ChatAnthropic({
+      model: modelName,
+      apiKey: "testing",
+      thinking: { type: "disabled" },
+    });
+
+    if (
+      modelName.startsWith("claude-fable-") ||
+      modelName.startsWith("claude-mythos-5-2")
+    ) {
+      expect(() => model.invocationParams({})).toThrow(
+        `thinking.type="disabled" is not supported for ${modelName}; omit thinking to use adaptive thinking instead`
+      );
+    } else {
+      expect(model.invocationParams({}).thinking).toEqual({ type: "disabled" });
+    }
+  });
+
+  test("rejects disabled thinking from invocationKwargs for Fable 5.1", () => {
+    const model = new ChatAnthropic({
+      model: "claude-fable-5-1",
+      apiKey: "testing",
+      invocationKwargs: { thinking: { type: "disabled" } },
+    });
+
+    expect(() => model.invocationParams({})).toThrow(
+      'thinking.type="disabled" is not supported for claude-fable-5-1; omit thinking to use adaptive thinking instead'
+    );
+  });
+
+  test.each(modelNames)("rejects thinking.type=enabled for %s", (modelName) => {
+    const model = new ChatAnthropic({
+      model: modelName,
+      apiKey: "testing",
+      // oxlint-disable-next-line @typescript-eslint/no-explicit-any
+      thinking: { type: "enabled", budget_tokens: 2048 } as any,
+    });
+
+    expect(() => model.invocationParams({})).toThrow(
+      `thinking.type="enabled" is not supported for ${modelName}; use thinking.type="adaptive" instead`
+    );
+  });
+
+  test.each(modelNames)(
+    "does not include sampling params for %s even if set to defaults",
+    (modelName) => {
+      const model = new ChatAnthropic({
+        model: modelName,
+        apiKey: "testing",
+        temperature: 1,
+        topP: 1,
+      });
+
+      const params = model.invocationParams({});
+
+      expect(params.temperature).toBeUndefined();
+      expect(params.top_p).toBeUndefined();
+      expect(params.top_k).toBeUndefined();
+    }
+  );
+});
+
+describe("Sonnet 5", () => {
+  test("default max_tokens for claude-sonnet-5 is 16384", () => {
+    const model = new ChatAnthropic({
+      model: "claude-sonnet-5",
+      apiKey: "testing",
+    });
+
+    const params = model.invocationParams({});
+    expect(params.max_tokens).toBe(16384);
+  });
+
+  test("rejects thinking.type=enabled for claude-sonnet-5", () => {
+    const model = new ChatAnthropic({
+      model: "claude-sonnet-5",
+      apiKey: "testing",
+      // oxlint-disable-next-line @typescript-eslint/no-explicit-any
+      thinking: { type: "enabled", budget_tokens: 2048 } as any,
+    });
+
+    expect(() => model.invocationParams({})).toThrow(
+      `thinking.type="enabled" is not supported for claude-sonnet-5; use thinking.type="adaptive" instead`
+    );
+  });
+
+  test("rejects thinking.budget_tokens for claude-sonnet-5", () => {
+    const model = new ChatAnthropic({
+      model: "claude-sonnet-5",
+      apiKey: "testing",
+      // oxlint-disable-next-line @typescript-eslint/no-explicit-any
+      thinking: { type: "adaptive", budget_tokens: 2048 } as any,
+    });
+
+    expect(() => model.invocationParams({})).toThrow(
+      `thinking.budget_tokens is not supported for claude-sonnet-5; use outputConfig.effort instead`
+    );
+  });
+
+  test("rejects non-default sampling params for claude-sonnet-5", () => {
+    const model = new ChatAnthropic({
+      model: "claude-sonnet-5",
+      apiKey: "testing",
+      temperature: 0.1,
+    });
+
+    expect(() => model.invocationParams({})).toThrow(
+      `temperature is not supported for claude-sonnet-5 when set to non-default values`
+    );
+  });
+
+  test("does not include sampling params for claude-sonnet-5 even if set to defaults", () => {
+    const model = new ChatAnthropic({
+      model: "claude-sonnet-5",
+      apiKey: "testing",
+      temperature: 1,
+      topP: 1,
+    });
+
+    const params = model.invocationParams({});
+
+    expect(params.temperature).toBeUndefined();
+    expect(params.top_p).toBeUndefined();
+    expect(params.top_k).toBeUndefined();
+  });
+
+  test("allows disabled thinking for claude-sonnet-5", () => {
+    const model = new ChatAnthropic({
+      model: "claude-sonnet-5",
+      apiKey: "testing",
+      thinking: { type: "disabled" },
+    });
+
+    expect(model.invocationParams({}).thinking).toEqual({ type: "disabled" });
+  });
+});
+
 describe("withStructuredOutput - StandardSchema", () => {
   function makeSerializableSchema() {
     return {
@@ -2010,5 +2930,253 @@ describe("withStructuredOutput - StandardSchema", () => {
     expect((result as any).parsed).toEqual({
       alerts: [{ description: "test", severity: "MEDIUM" }],
     });
+  });
+});
+
+describe("profile mid-conversation support", () => {
+  test.each([
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "claude-mythos-5",
+  ])("%s supports mid-conversation system messages and tools", (model) => {
+    const chatModel = new ChatAnthropic({ model, apiKey: "test" });
+    expect(chatModel.profile.midConversationSystemMessages).toBe(true);
+    expect(chatModel.profile.midConversationTools).toBe(true);
+  });
+
+  test("claude-sonnet-5 supports system messages but not tools", () => {
+    const chatModel = new ChatAnthropic({
+      model: "claude-sonnet-5",
+      apiKey: "test",
+    });
+    expect(chatModel.profile.midConversationSystemMessages).toBe(true);
+    expect(chatModel.profile.midConversationTools).toBe(false);
+  });
+
+  test("older models leave the capability unset", () => {
+    const chatModel = new ChatAnthropic({
+      model: "claude-sonnet-4-6",
+      apiKey: "test",
+    });
+    expect(chatModel.profile.midConversationSystemMessages).toBeUndefined();
+    expect(chatModel.profile.midConversationTools).toBeUndefined();
+  });
+});
+
+test.each(["claude-fable-5-2", "claude-mythos-5-2"])(
+  "%s supports native output, profiles, and the computer toolset",
+  (model) => {
+    const llm = new ChatAnthropic({ model, apiKey: "testing" });
+    expect(llm.profile).toMatchObject({
+      maxInputTokens: 1000000,
+      maxOutputTokens: 128000,
+      structuredOutput: true,
+      midConversationSystemMessages: true,
+      midConversationTools: true,
+    });
+    const bind = vi.spyOn(llm, "withConfig");
+    llm.withStructuredOutput(z.object({ answer: z.string() }));
+    expect(bind.mock.calls[0][0]).not.toHaveProperty("tool_choice");
+    bind.mockClear();
+    llm.withStructuredOutput(
+      {
+        type: "object",
+        properties: { answer: { const: "yes" } },
+        required: ["answer"],
+      },
+      { method: "jsonSchema" }
+    );
+    expect(bind.mock.calls[0][0]).toMatchObject({
+      outputConfig: {
+        format: { schema: { properties: { answer: { const: "yes" } } } },
+      },
+    });
+    bind.mockClear();
+    const toolset = { type: "computer_toolset_20260801" };
+    llm.bindTools([toolset]);
+    expect(bind.mock.calls[0][0]).toMatchObject({ tools: [toolset] });
+  }
+);
+
+describe("Opus and Sonnet 5.5 and 5.6", () => {
+  test("ChatAnthropic defaults to claude-sonnet-4-6", () => {
+    const llm = new ChatAnthropic({ apiKey: "testing" });
+    expect(llm.model).toBe("claude-sonnet-4-6");
+    const params = llm.invocationParams({});
+    expect(params.model).toBe("claude-sonnet-4-6");
+    expect(params.thinking).toBeUndefined();
+    expect(params.temperature).toBeUndefined();
+  });
+
+  test.each([
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+  ])("withStructuredOutput does not force a tool call for %s", (model) => {
+    const llm = new ChatAnthropic({ model, apiKey: "testing" });
+    const bind = vi.spyOn(llm, "withConfig");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    llm.withStructuredOutput(z.object({ answer: z.string() }));
+    expect(bind.mock.calls[0][0]).not.toHaveProperty("tool_choice");
+    warn.mockRestore();
+  });
+
+  test.each([
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+  ])("rejects explicitly disabled thinking for %s", (model) => {
+    const llm = new ChatAnthropic({
+      model,
+      apiKey: "testing",
+      thinking: { type: "disabled" },
+    });
+    expect(() => llm.invocationParams({})).toThrow(
+      `thinking.type="disabled" is not supported for ${model}; omit thinking to use adaptive thinking instead`
+    );
+  });
+
+  test.each(["claude-opus-5-6", "claude-sonnet-5-6"])(
+    "rejects disabled thinking for %s at low effort",
+    (model) => {
+      const llm = new ChatAnthropic({
+        model,
+        apiKey: "testing",
+        thinking: { type: "disabled" },
+        outputConfig: { effort: "low" },
+      });
+      expect(() => llm.invocationParams({})).toThrow(
+        `thinking.type="disabled" is not supported for ${model}`
+      );
+    }
+  );
+
+  test.each(["claude-opus-5-6", "claude-sonnet-5-6"])(
+    "%s has a profile without forced tool choice",
+    (model) => {
+      const llm = new ChatAnthropic({ model, apiKey: "testing" });
+      expect(llm.profile).toMatchObject({
+        maxInputTokens: 1000000,
+        maxOutputTokens: 128000,
+        structuredOutput: true,
+        toolChoice: false,
+        midConversationSystemMessages: true,
+        midConversationTools: true,
+      });
+    }
+  );
+});
+
+describe("per-call maxTokens", () => {
+  function makeMockedModel(fields: Partial<ChatAnthropicInput> = {}) {
+    const mockFetch = vi.fn(
+      async (_url: string | URL | Request, _init?: RequestInit) =>
+        new Response(
+          JSON.stringify({
+            id: "msg_test",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-5-20250929",
+            content: [{ type: "text", text: "ok" }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+    );
+    const model = new ChatAnthropic({
+      model: "claude-sonnet-4-5-20250929",
+      anthropicApiKey: "testing",
+      clientOptions: { fetch: mockFetch },
+      maxRetries: 0,
+      ...fields,
+    });
+    return { model, mockFetch };
+  }
+
+  function sentMaxTokens(mockFetch: ReturnType<typeof vi.fn>): unknown {
+    const [, init] = mockFetch.mock.calls[0];
+    return JSON.parse(init.body as string).max_tokens;
+  }
+
+  test("sends the model's maxTokens when no call sets one", async () => {
+    const { model, mockFetch } = makeMockedModel({ maxTokens: 1000 });
+    await model.invoke("hi");
+    expect(sentMaxTokens(mockFetch)).toBe(1000);
+  });
+
+  test("sends the model default when neither the model nor the call sets one", async () => {
+    const { model, mockFetch } = makeMockedModel();
+    await model.invoke("hi");
+    expect(sentMaxTokens(mockFetch)).toBe(model.maxTokens);
+  });
+
+  test("sends the maxTokens passed to invoke", async () => {
+    const { model, mockFetch } = makeMockedModel({ maxTokens: 1000 });
+    await model.invoke("hi", { maxTokens: 100 });
+    expect(sentMaxTokens(mockFetch)).toBe(100);
+  });
+
+  test("sends the maxTokens bound with withConfig", async () => {
+    const { model, mockFetch } = makeMockedModel({ maxTokens: 1000 });
+    await model.withConfig({ maxTokens: 200 }).invoke("hi");
+    expect(sentMaxTokens(mockFetch)).toBe(200);
+  });
+
+  test("sends the maxTokens bound with bindTools", async () => {
+    const { model, mockFetch } = makeMockedModel({ maxTokens: 1000 });
+    const weather = tool(async () => "sunny", {
+      name: "get_weather",
+      description: "Get the weather",
+      schema: z.object({ city: z.string() }),
+    });
+    await model.bindTools([weather], { maxTokens: 300 }).invoke("hi");
+    expect(sentMaxTokens(mockFetch)).toBe(300);
+  });
+
+  test("streams with the maxTokens passed to the call", async () => {
+    const { model, mockFetch } = makeMockedModel({ maxTokens: 1000 });
+    mockFetch.mockImplementation(
+      async () =>
+        new Response(
+          [
+            `event: message_start\ndata: ${JSON.stringify({
+              type: "message_start",
+              message: {
+                id: "msg_test",
+                type: "message",
+                role: "assistant",
+                model: "claude-sonnet-4-5-20250929",
+                content: [],
+                stop_reason: null,
+                stop_sequence: null,
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+            })}\n\n`,
+            `event: message_delta\ndata: ${JSON.stringify({
+              type: "message_delta",
+              delta: { stop_reason: "end_turn", stop_sequence: null },
+              usage: { output_tokens: 1 },
+            })}\n\n`,
+            `event: message_stop\ndata: ${JSON.stringify({
+              type: "message_stop",
+            })}\n\n`,
+          ].join(""),
+          { status: 200, headers: { "content-type": "text/event-stream" } }
+        )
+    );
+    for await (const _ of await model.stream("hi", { maxTokens: 400 })) {
+      // drain the stream
+    }
+    expect(sentMaxTokens(mockFetch)).toBe(400);
+  });
+
+  test("reports the per-call maxTokens to LangSmith", () => {
+    const { model } = makeMockedModel({ maxTokens: 1000 });
+    expect(model.getLsParams({ maxTokens: 500 }).ls_max_tokens).toBe(500);
   });
 });

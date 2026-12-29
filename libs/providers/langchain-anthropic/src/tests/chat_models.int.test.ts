@@ -19,6 +19,8 @@ import {
   SystemMessagePromptTemplate,
 } from "@langchain/core/prompts";
 import { CallbackManager } from "@langchain/core/callbacks/manager";
+import { BaseCallbackHandler } from "@langchain/core/callbacks/base";
+import type { LLMResult } from "@langchain/core/outputs";
 import { concat } from "@langchain/core/utils/stream";
 import { AnthropicVertex } from "@anthropic-ai/vertex-sdk";
 import { BaseLanguageModelInput } from "@langchain/core/language_models/base";
@@ -56,16 +58,43 @@ async function invoke(
 }
 
 // use this for tests involving "extended thinking"
-const extendedThinkingModelName = "claude-sonnet-4-5-20250929";
+const extendedThinkingModelName = "claude-sonnet-4-6";
 
 // use this for tests involving citations
-const citationsModelName = "claude-sonnet-4-5-20250929";
+const citationsModelName = "claude-sonnet-5-5";
 
 // use this for tests involving PDF documents
 const pdfModelName = "claude-haiku-4-5-20251001";
 
 // Use this model for all other tests
 const modelName = "claude-haiku-4-5-20251001";
+
+function isModelAccessRestrictedError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+
+  const status = (error as { status?: unknown }).status;
+  if (status === 403 || status === 404) {
+    return true;
+  }
+
+  const message = (error as { message?: unknown }).message;
+  if (typeof message !== "string") {
+    return false;
+  }
+
+  const normalized = message.toLowerCase();
+  return (
+    normalized.includes("model_not_available") ||
+    normalized.includes("data retention enabled") ||
+    normalized.includes("model_not_found") ||
+    normalized.includes("model not found") ||
+    normalized.includes("forbidden") ||
+    normalized.includes("not authorized") ||
+    normalized.includes("project glasswing")
+  );
+}
 
 test("Test ChatAnthropic", async () => {
   const chat = new ChatAnthropic({
@@ -1531,10 +1560,10 @@ describe("Opus 4.1", () => {
   });
 });
 
-describe("Sonnet 4.5", () => {
+describe("Sonnet 5.5", () => {
   it("works without passing any args", async () => {
     const model = new ChatAnthropic({
-      model: "claude-sonnet-4-5-20250929",
+      model: "claude-sonnet-5-5",
     });
     const response = await model.invoke(
       "Please respond to this message simply with: Hello"
@@ -1542,26 +1571,23 @@ describe("Sonnet 4.5", () => {
     expect(response.content.length).toBeGreaterThan(0);
   });
 
-  it("works with streaming and thinking", async () => {
+  it("works with adaptive thinking and effort", async () => {
     const model = new ChatAnthropic({
-      model: "claude-sonnet-4-5-20250929",
-      thinking: {
-        type: "enabled",
-        budget_tokens: 1024,
-      },
+      model: "claude-sonnet-5-5",
+      outputConfig: { effort: "low" },
     });
 
     const response = await model.invoke(
       "Please respond to this message simply with: Hello"
     );
 
-    expect(response.content.length).toBeGreaterThan(0);
+    expect(response.text.length).toBeGreaterThan(0);
   });
 
   // https://github.com/langchain-ai/langchainjs/issues/9258
-  it("works when passing topP arg", async () => {
+  it("works when passing topP arg to a model that accepts sampling params", async () => {
     const model = new ChatAnthropic({
-      model: "claude-sonnet-4-5-20250929",
+      model: "claude-sonnet-4-6",
       topP: 0.99,
     });
     const response = await model.invoke(
@@ -1571,15 +1597,59 @@ describe("Sonnet 4.5", () => {
   });
 });
 
-describe("Opus 4.5", () => {
+describe("Opus 5.5", () => {
   it("works without passing any args", async () => {
     const model = new ChatAnthropic({
-      model: "claude-opus-4-5",
+      model: "claude-opus-5-5",
     });
     const response = await model.invoke(
       "Please respond to this message simply with: Hello"
     );
     expect(response.content.length).toBeGreaterThan(0);
+  });
+});
+
+describe("Fable 5", () => {
+  it("works with default parameters", async ({ skip }) => {
+    const model = new ChatAnthropic({
+      model: "claude-fable-5",
+    });
+
+    try {
+      const response = await model.invoke(
+        "Please respond to this message simply with: Hello"
+      );
+      expect(response.content.length).toBeGreaterThan(0);
+    } catch (error) {
+      if (isModelAccessRestrictedError(error)) {
+        skip();
+        return;
+      }
+      throw error;
+    }
+  });
+});
+
+describe("Mythos 5", () => {
+  it("works with default parameters when account access is enabled", async ({
+    skip,
+  }) => {
+    const model = new ChatAnthropic({
+      model: "claude-mythos-5",
+    });
+
+    try {
+      const response = await model.invoke(
+        "Please respond to this message simply with: Hello"
+      );
+      expect(response.content.length).toBeGreaterThan(0);
+    } catch (error) {
+      if (isModelAccessRestrictedError(error)) {
+        skip();
+        return;
+      }
+      throw error;
+    }
   });
 });
 
@@ -1597,7 +1667,7 @@ it("won't modify structured output content if outputVersion is set", async () =>
 
 describe("will work with native structured output", () => {
   const schema = z.object({ name: z.string() });
-  test.each(["claude-opus-4-1", "claude-sonnet-4-5-20250929"])(
+  test.each(["claude-opus-4-1", "claude-sonnet-5-5"])(
     "works with %s",
     async (modelName) => {
       const model = new ChatAnthropic({
@@ -1652,6 +1722,32 @@ describe("Anthropic Reasoning with contentBlocks", () => {
     const reasoningBlocks = blocks.filter((b) => b.type === "reasoning");
     expect(reasoningBlocks.length).toBeGreaterThan(0);
     expect((reasoningBlocks[0] as any).reasoning.length).toBeGreaterThan(10);
+  }, 60000);
+});
+
+describe("Opus 5", () => {
+  test("invokes with adaptive thinking enabled by default", async () => {
+    const model = new ChatAnthropic({
+      model: "claude-opus-5",
+      maxTokens: 1024,
+      outputConfig: { effort: "low" },
+    });
+
+    const result = await model.invoke("Reply with the word 'ready'.");
+    expect(result.content).toBeDefined();
+  }, 60000);
+});
+
+describe("Sonnet 5", () => {
+  test("invokes with adaptive thinking enabled by default", async () => {
+    const model = new ChatAnthropic({
+      model: "claude-sonnet-5",
+      maxTokens: 1024,
+      outputConfig: { effort: "low" },
+    });
+
+    const result = await model.invoke("Reply with the word 'ready'.");
+    expect(result.content).toBeDefined();
   }, 60000);
 });
 
@@ -1855,5 +1951,62 @@ describe("Opus 4.6", () => {
       expect(typeof compactionBlock.content).toBe("string");
       expect(compactionBlock.content.length).toBeGreaterThan(0);
     }, 120000);
+  });
+});
+
+describe("llmOutput.tokenUsage matches usage_metadata on streaming paths (#11424 regression)", () => {
+  test(".stream()", async () => {
+    let callbackResult: LLMResult | undefined;
+    const model = new ChatAnthropic({
+      model: modelName,
+      callbacks: [
+        {
+          async handleLLMEnd(output: LLMResult) {
+            callbackResult = output;
+          },
+        },
+      ],
+    });
+
+    let res: AIMessageChunk | undefined;
+    for await (const chunk of await model.stream("Say OK.")) {
+      res = res ? concat(res, chunk) : chunk;
+    }
+
+    expect(callbackResult?.llmOutput?.tokenUsage).toEqual({
+      promptTokens: res?.usage_metadata?.input_tokens,
+      completionTokens: res?.usage_metadata?.output_tokens,
+      totalTokens: res?.usage_metadata?.total_tokens,
+    });
+  });
+
+  test("invoke() with a streaming-preferring callback", async () => {
+    class PreferStreamingCallbackHandler extends BaseCallbackHandler {
+      name = "prefer-streaming";
+
+      lc_prefer_streaming = true;
+
+      handleLLMNewToken() {}
+    }
+
+    let callbackResult: LLMResult | undefined;
+    const model = new ChatAnthropic({ model: modelName });
+
+    const res: AIMessage = await model.invoke("Say OK.", {
+      callbacks: [
+        new PreferStreamingCallbackHandler(),
+        {
+          async handleLLMEnd(output: LLMResult) {
+            callbackResult = output;
+          },
+        },
+      ],
+    });
+
+    expect(callbackResult?.llmOutput?.tokenUsage).toEqual({
+      promptTokens: res.usage_metadata?.input_tokens,
+      completionTokens: res.usage_metadata?.output_tokens,
+      totalTokens: res.usage_metadata?.total_tokens,
+    });
   });
 });

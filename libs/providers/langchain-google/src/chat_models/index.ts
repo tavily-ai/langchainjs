@@ -1,11 +1,13 @@
 import { getEnvironmentVariable } from "@langchain/core/utils/env";
 import { WebApiClient } from "../clients/index.js";
 import {
+  applyGeminiGatewayParams,
   BaseChatGoogle,
+  isGoogleApiEndpoint,
   BaseChatGoogleCallOptions,
   BaseChatGoogleParams,
-  getGoogleChatModelParams,
 } from "./base.js";
+import { getGoogleChatModelParams } from "../converters/shared/params.js";
 
 /**
  * Configuration parameters for the ChatGoogle model.
@@ -46,11 +48,40 @@ export class ChatGoogle extends BaseChatGoogle<ChatGoogleCallOptions> {
     modelOrParams: string | ChatGoogleParams,
     paramsArg?: Omit<ChatGoogleParams, "model">
   ) {
-    const params = getGoogleChatModelParams(modelOrParams, paramsArg);
+    let params = getGoogleChatModelParams(modelOrParams, paramsArg);
+    // Route through the LangSmith gateway (Gemini Developer API path) when
+    // configured, before falling back to the provider API-key env var so the
+    // gateway key can take precedence.
+    const callerEndpoint = params.endpoint;
+    params = applyGeminiGatewayParams(params);
     params.apiKey = params?.apiKey ?? getEnvironmentVariable("GOOGLE_API_KEY");
     const apiClient = params?.apiClient ?? new WebApiClient(params);
     super({ ...params, apiClient });
+    // The gateway rewrites `endpoint`, so judge the caller's own value.
+    this.googleApiDefault = isGoogleApiEndpoint(callerEndpoint);
 
     this.apiKey = params.apiKey;
   }
 }
+
+export {
+  BaseChatGoogle,
+  type BaseChatGoogleParams,
+  type BaseChatGoogleCallOptions,
+} from "./base.js";
+export * from "./handlers/index.js";
+export type {
+  GoogleChatApiHandlerParams,
+  GenerateContentApiHandlerParams,
+  InteractionsApiHandlerParams,
+  GoogleChatApiHandlerFactory,
+  GoogleChatApiHandlerConfig,
+  GenerateContentInvocationParams,
+  InteractionsInvocationParams,
+  BaseChatGoogleFields,
+  GenerateContentSpecificFields,
+  GenerateContentFields,
+  InteractionsSpecificFields,
+  InteractionsFields,
+  ChatGoogleFields,
+} from "./types.js";

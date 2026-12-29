@@ -1,4 +1,3 @@
-/* oxlint-disable no-instanceof/no-instanceof */
 /* oxlint-disable @typescript-eslint/no-explicit-any */
 import { InteropZodObject } from "@langchain/core/utils/types";
 
@@ -9,11 +8,13 @@ import {
   Send,
   Command,
   CompiledStateGraph,
+  isCommand,
   type GetStateOptions,
   type LangGraphRunnableConfig,
   type StreamMode,
   type StreamOutputMap,
   type PregelOptions,
+  type StreamTransformer,
 } from "@langchain/langgraph";
 import type {
   BaseCheckpointSaver,
@@ -51,6 +52,12 @@ import {
   initializeMiddlewareStates,
   parseJumpToTarget,
 } from "./nodes/utils.js";
+import {
+  createToolCallTransformer,
+  createSubagentTransformer,
+  type AgentRunStream,
+  type InferStreamExtensions,
+} from "./transformers/index.js";
 
 import type {
   WithStateGraphNodes,
@@ -63,6 +70,7 @@ import type { BuiltInState, JumpTo, UserInput } from "./types.js";
 import type { InvokeConfiguration, StreamConfiguration } from "./runtime.js";
 import type {
   AgentMiddleware,
+  AnyAgentMiddleware,
   InferMiddlewareContextInputs,
   InferMiddlewareStates,
   InferMiddlewareInputStates,
@@ -73,6 +81,7 @@ import type {
 } from "./middleware/types.js";
 import { type ResponseFormatUndefined } from "./responses.js";
 import { getHookConstraint } from "./middleware/utils.js";
+import { toGraphDefaultConfig } from "./utils.js";
 
 /**
  * In the ReAct pattern we have three main nodes:
@@ -157,8 +166,9 @@ export class ReactAgent<
     Record<string, any>,
     undefined,
     AnyAnnotationRoot,
-    readonly AgentMiddleware[],
-    readonly (ClientTool | ServerTool)[]
+    readonly AnyAgentMiddleware[],
+    readonly (ClientTool | ServerTool)[],
+    ReadonlyArray<() => StreamTransformer<any>>
   >,
 > {
   /**
@@ -168,7 +178,7 @@ export class ReactAgent<
    */
   declare readonly "~agentTypes": Types;
 
-  #graph: AgentGraph<Types>;
+  #graph: CompiledStateGraph<any, any, any, any, any, any, unknown>;
 
   #toolBehaviorVersion: "v1" | "v2" = "v2";
 
@@ -186,6 +196,7 @@ export class ReactAgent<
   ) {
     this.#defaultConfig = mergeConfigs(defaultConfig ?? {}, {
       metadata: { ls_integration: "langchain_create_agent" },
+      configurable: { ls_agent_type: "root" },
     });
     if (options.name) {
       this.#defaultConfig = mergeConfigs(this.#defaultConfig, {
@@ -376,6 +387,16 @@ export class ReactAgent<
      * to allow middleware to handle dynamically registered tools.
      */
     const hasWrapToolCallMiddleware = middleware.some((m) => m.wrapToolCall);
+    if (
+      this.#toolBehaviorVersion === "v1" &&
+      middleware.some(
+        (m) => m.name === "HumanInTheLoopMiddleware" && m.wrapToolCall
+      )
+    ) {
+      throw new Error(
+        'humanInTheLoopMiddleware({ interruptMode: "per_call" }) requires createAgent version "v2" (the default). Version "v1" runs every tool call in one task, so per-call interrupts would share an ID.'
+      );
+    }
     const clientTools = toolClasses.filter(isClientTool);
 
     /**
@@ -386,6 +407,9 @@ export class ReactAgent<
       const toolNode = new ToolNode(clientTools, {
         signal: this.options.signal,
         wrapToolCall: wrapToolCall(middleware),
+        stateKeys: Object.keys(workflow.channels).filter(
+          (key) => key !== "jumpTo"
+        ),
       });
       allNodeWorkflows.addNode(TOOLS_NODE_NAME, toolNode);
     }
@@ -661,14 +685,40 @@ export class ReactAgent<
     }
 
     /**
-     * compile the graph
+     * compile the graph with native + user-defined stream transformers
      */
+    const middlewareStreamTransformers = (
+      this.options.middleware ?? []
+    ).flatMap((m) => m.streamTransformers ?? []);
+    const compileTransformers = [
+      /* built-in stream transformers */
+      createToolCallTransformer([]),
+      createSubagentTransformer([]),
+      /* middleware stream transformers */
+      ...middlewareStreamTransformers,
+      /* user-defined stream transformers */
+      ...(this.options.streamTransformers ?? []),
+    ];
+
     this.#graph = allNodeWorkflows.compile({
       checkpointer: this.options.checkpointer,
       store: this.options.store,
       name: this.options.name,
       description: this.options.description,
+      transformers: compileTransformers,
     }) as unknown as AgentGraph<Types>;
+
+    /**
+     * LangGraph API resolves exported agents by unwrapping ReactAgent to the
+     * inner compiled graph (see langgraph-api load.utils `afterResolve`) and
+     * calls streamEvents on that pregel directly. That path only sees config
+     * baked into the graph via `.withConfig()`, not ReactAgent's #defaultConfig
+     * merged at invoke/stream time — so propagate static defaults here.
+     */
+    const graphDefaultConfig = toGraphDefaultConfig(this.#defaultConfig);
+    if (Object.keys(graphDefaultConfig).length > 0) {
+      this.#graph = this.#graph.withConfig(graphDefaultConfig);
+    }
   }
 
   /**
@@ -726,6 +776,13 @@ export class ReactAgent<
     );
   }
 
+  #getGraphConfig(config?: RunnableConfig) {
+    return mergeConfigs(
+      { ...this.#defaultConfig, callbacks: undefined },
+      config
+    );
+  }
+
   /**
    * Get possible edge destinations from model node.
    * @param toolClasses names of tools to call
@@ -765,10 +822,12 @@ export class ReactAgent<
       const messages = builtInState.messages;
       const lastMessage = messages[messages.length - 1];
 
-      // Check if we just executed a returnDirect tool
+      // Check if we just executed a returnDirect tool successfully. A failed
+      // call goes back to the model so it can correct itself and retry.
       if (
         ToolMessage.isInstance(lastMessage) &&
         lastMessage.name &&
+        lastMessage.status !== "error" &&
         shouldReturnDirect.has(lastMessage.name)
       ) {
         // If we have a response format, route to agent to generate structured response
@@ -832,8 +891,7 @@ export class ReactAgent<
       }
 
       return regularToolCalls.map(
-        (toolCall) =>
-          new Send(TOOLS_NODE_NAME, { ...state, lg_tool_call: toolCall })
+        (toolCall) => new Send(TOOLS_NODE_NAME, { lg_tool_call: toolCall })
       );
     };
   }
@@ -909,8 +967,7 @@ export class ReactAgent<
           return TOOLS_NODE_NAME;
         }
         return pendingToolCalls.map(
-          (toolCall) =>
-            new Send(TOOLS_NODE_NAME, { ...state, lg_tool_call: toolCall })
+          (toolCall) => new Send(TOOLS_NODE_NAME, { lg_tool_call: toolCall })
         );
       }
 
@@ -972,8 +1029,7 @@ export class ReactAgent<
       }
 
       return regularToolCalls.map(
-        (toolCall) =>
-          new Send(TOOLS_NODE_NAME, { ...state, lg_tool_call: toolCall })
+        (toolCall) => new Send(TOOLS_NODE_NAME, { lg_tool_call: toolCall })
       );
     };
   }
@@ -1090,7 +1146,7 @@ export class ReactAgent<
     if (
       !this.options.middleware ||
       this.options.middleware.length === 0 ||
-      state instanceof Command ||
+      isCommand(state) ||
       !state
     ) {
       return state;
@@ -1103,22 +1159,15 @@ export class ReactAgent<
     const threadState = await this.#graph
       .getState(config)
       .catch(() => ({ values: {} }));
-    const updatedState = {
-      ...threadState.values,
+
+    // Don't pass saved fields back in: the graph would run their reducers again
+    const unsavedDefaults = Object.entries(defaultStates).filter(
+      ([key]) => !(key in threadState.values)
+    );
+    return {
+      ...Object.fromEntries(unsavedDefaults),
       ...state,
     } as InvokeStateParameter<Types>;
-    if (!updatedState) {
-      return updatedState;
-    }
-
-    // Only add defaults for keys that don't exist in current state
-    for (const [key, value] of Object.entries(defaultStates)) {
-      if (!(key in updatedState)) {
-        updatedState[key as keyof typeof updatedState] = value;
-      }
-    }
-
-    return updatedState;
   }
 
   /**
@@ -1176,7 +1225,7 @@ export class ReactAgent<
     >
   ) {
     type FullState = MergedAgentState<Types>;
-    const mergedConfig = mergeConfigs(this.#defaultConfig, config);
+    const mergedConfig = this.#getGraphConfig(config);
     const initializedState = await this.#initializeMiddlewareStates(
       state,
       mergedConfig as RunnableConfig
@@ -1184,12 +1233,7 @@ export class ReactAgent<
 
     return this.#graph.invoke(
       initializedState,
-      mergedConfig as unknown as InferContextInput<
-        Types["Context"] extends AnyAnnotationRoot | InteropZodObject
-          ? Types["Context"]
-          : AnyAnnotationRoot
-      > &
-        InferMiddlewareContextInputs<Types["Middleware"]>
+      mergedConfig
     ) as Promise<FullState>;
   }
 
@@ -1253,15 +1297,12 @@ export class ReactAgent<
       TEncoding
     >
   ) {
-    const mergedConfig = mergeConfigs(this.#defaultConfig, config);
+    const mergedConfig = this.#getGraphConfig(config);
     const initializedState = await this.#initializeMiddlewareStates(
       state,
       mergedConfig as RunnableConfig
     );
-    return this.#graph.stream(
-      initializedState,
-      mergedConfig as Record<string, any>
-    ) as Promise<
+    return this.#graph.stream(initializedState, mergedConfig) as Promise<
       IterableReadableStream<
         StreamOutputMap<
           TStreamMode,
@@ -1275,6 +1316,221 @@ export class ReactAgent<
         >
       >
     >;
+  }
+
+  /**
+   * Executes the agent with the v3 streaming interface, returning an
+   * {@link AgentRunStream} that provides ergonomic, typed projections for
+   * messages, tool calls, and middleware events — without requiring knowledge
+   * of Pregel channels, stream modes, or namespace routing.
+   *
+   * Pass `version: "v3"` to opt into this projection-oriented stream. Omitting
+   * `version` returns the `version: "v2"` event stream.
+   *
+   * @deprecated Use `stream()` or `streamEvents(input, { version: "v2" })`
+   * instead.
+   *
+   * @param state - The initial state for the agent execution. Can be:
+   *   - An object containing `messages` array and any middleware-specific state properties
+   *   - A Command object for more advanced control flow
+   *
+   * @param config - Runtime configuration including:
+   * @param config.version - Must be `"v3"` to use the {@link AgentRunStream}
+   *   interface.
+   * @param config.context - The context for the agent execution.
+   * @param config.configurable - LangGraph configuration options like `thread_id`, `run_id`, etc.
+   * @param config.store - The store for the agent execution for persisting state.
+   * @param config.signal - An optional AbortSignal for the agent execution.
+   * @param config.recursionLimit - The recursion limit for the agent execution.
+   * @param config.transformers - Additional call-site stream transformers. These
+   *   run after the built-in agent transformers and any transformers registered
+   *   at creation time via `createAgent({ streamTransformers })`.
+   *
+   * @returns A Promise that resolves to an {@link AgentRunStream} providing:
+   *   - `run.messages` — all AI message lifecycles with streaming `.text` and `.reasoning`
+   *   - `run.toolCalls` — individual tool call streams with `.input`, `.output`, `.status`
+   *   - `run.middleware` — middleware lifecycle events (before/after agent/model)
+   *   - `run.values` — state snapshots (async iterable + promise-like)
+   *   - `run.output` — final agent state when the run completes
+   *   - `run.subgraphs` — child subgraph run streams
+   *   - `run.extensions` — merged projections from user-supplied transformers
+   *
+   * @example
+   * ```typescript
+   * const run = await agent.streamEvents(
+   *   {
+   *     messages: [{ role: "user", content: "What's the weather in Paris?" }],
+   *   },
+   *   { version: "v3" }
+   * );
+   *
+   * // Stream all messages
+   * for await (const msg of run.messages) {
+   *   for await (const token of msg.text) {
+   *     process.stdout.write(token);
+   *   }
+   * }
+   *
+   * // Observe tool calls
+   * for await (const call of run.toolCalls) {
+   *   console.log(`Tool: ${call.name}`, call.input);
+   *   console.log(`Result:`, await call.output);
+   * }
+   *
+   * // Get final state
+   * const state = await run.output;
+   * ```
+   */
+  streamEvents(
+    state: InvokeStateParameter<Types>,
+    config: InvokeConfiguration<
+      InferContextInput<
+        Types["Context"] extends AnyAnnotationRoot | InteropZodObject
+          ? Types["Context"]
+          : AnyAnnotationRoot
+      > &
+        InferMiddlewareContextInputs<Types["Middleware"]>
+    > & {
+      version: "v3";
+      transformers?: ReadonlyArray<() => StreamTransformer<any>>;
+    }
+  ): Promise<
+    AgentRunStream<
+      MergedAgentState<Types>,
+      Types["Tools"],
+      InferStreamExtensions<Types["StreamTransformers"]>
+    >
+  >;
+
+  streamEvents(
+    state: InvokeStateParameter<Types>,
+    config?: StreamConfiguration<
+      InferContextInput<
+        Types["Context"] extends AnyAnnotationRoot | InteropZodObject
+          ? Types["Context"]
+          : AnyAnnotationRoot
+      > &
+        InferMiddlewareContextInputs<Types["Middleware"]>,
+      StreamMode | StreamMode[] | undefined,
+      boolean,
+      "text/event-stream" | undefined
+    > & { version?: "v1" | "v2" },
+    streamOptions?: Parameters<Runnable["streamEvents"]>[2]
+  ): IterableReadableStream<StreamEvent>;
+
+  streamEvents(
+    state: InvokeStateParameter<Types>,
+    config:
+      | (StreamConfiguration<
+          InferContextInput<
+            Types["Context"] extends AnyAnnotationRoot | InteropZodObject
+              ? Types["Context"]
+              : AnyAnnotationRoot
+          > &
+            InferMiddlewareContextInputs<Types["Middleware"]>,
+          StreamMode | StreamMode[] | undefined,
+          boolean,
+          "text/event-stream" | undefined
+        > & { version?: "v1" | "v2" })
+      | undefined,
+    streamOptions: Parameters<Runnable["streamEvents"]>[2]
+  ): IterableReadableStream<StreamEvent>;
+
+  streamEvents(
+    state: InvokeStateParameter<Types>,
+    config?:
+      | (InvokeConfiguration<
+          InferContextInput<
+            Types["Context"] extends AnyAnnotationRoot | InteropZodObject
+              ? Types["Context"]
+              : AnyAnnotationRoot
+          > &
+            InferMiddlewareContextInputs<Types["Middleware"]>
+        > & {
+          version: "v3";
+          transformers?: ReadonlyArray<() => StreamTransformer<any>>;
+        })
+      | (StreamConfiguration<
+          InferContextInput<
+            Types["Context"] extends AnyAnnotationRoot | InteropZodObject
+              ? Types["Context"]
+              : AnyAnnotationRoot
+          > &
+            InferMiddlewareContextInputs<Types["Middleware"]>,
+          StreamMode | StreamMode[] | undefined,
+          boolean,
+          "text/event-stream" | undefined
+        > & { version?: "v1" | "v2" }),
+    streamOptions?: Parameters<Runnable["streamEvents"]>[2]
+  ):
+    | Promise<
+        AgentRunStream<
+          MergedAgentState<Types>,
+          Types["Tools"],
+          InferStreamExtensions<Types["StreamTransformers"]>
+        >
+      >
+    | IterableReadableStream<StreamEvent> {
+    if (config?.version !== "v3" || streamOptions != null) {
+      const mergedConfig = this.#getGraphConfig(config);
+      const version =
+        config?.version === "v1" || config?.version === "v2"
+          ? config.version
+          : "v2";
+      return this.#graph.streamEvents(
+        state,
+        {
+          ...(mergedConfig as Partial<
+            PregelOptions<
+              any,
+              any,
+              any,
+              StreamMode | StreamMode[] | undefined,
+              boolean,
+              "text/event-stream"
+            >
+          >),
+          version,
+        },
+        streamOptions
+      );
+    }
+
+    return (async () => {
+      type FullState = MergedAgentState<Types>;
+      const agentConfig = config as InvokeConfiguration<
+        InferContextInput<
+          Types["Context"] extends AnyAnnotationRoot | InteropZodObject
+            ? Types["Context"]
+            : AnyAnnotationRoot
+        > &
+          InferMiddlewareContextInputs<Types["Middleware"]>
+      > & {
+        version: "v3";
+        transformers?: ReadonlyArray<() => StreamTransformer<any>>;
+      };
+
+      const {
+        transformers: callSiteTransformers,
+        version: _version,
+        ...restConfig
+      } = agentConfig ?? {};
+      const mergedConfig = this.#getGraphConfig(restConfig);
+      const initializedState = await this.#initializeMiddlewareStates(
+        state,
+        mergedConfig as RunnableConfig
+      );
+
+      return (await this.#graph.streamEvents(initializedState, {
+        ...(mergedConfig as Record<string, any>),
+        version: "v3",
+        transformers: callSiteTransformers,
+      })) as unknown as AgentRunStream<
+        FullState,
+        Types["Tools"],
+        InferStreamExtensions<Types["StreamTransformers"]>
+      >;
+    })();
   }
 
   /**
@@ -1328,44 +1584,6 @@ export class ReactAgent<
    *
    * Note: we intentionally return as `never` to avoid type errors due to type inference.
    */
-
-  /**
-   * @internal
-   */
-  streamEvents(
-    state: InvokeStateParameter<Types>,
-    config?: StreamConfiguration<
-      InferContextInput<
-        Types["Context"] extends AnyAnnotationRoot | InteropZodObject
-          ? Types["Context"]
-          : AnyAnnotationRoot
-      > &
-        InferMiddlewareContextInputs<Types["Middleware"]>,
-      StreamMode | StreamMode[] | undefined,
-      boolean,
-      "text/event-stream" | undefined
-    > & { version?: "v1" | "v2" },
-    streamOptions?: Parameters<Runnable["streamEvents"]>[2]
-  ): IterableReadableStream<StreamEvent> {
-    const mergedConfig = mergeConfigs(this.#defaultConfig, config);
-    return this.#graph.streamEvents(
-      state,
-      {
-        ...(mergedConfig as Partial<
-          PregelOptions<
-            any,
-            any,
-            any,
-            StreamMode | StreamMode[] | undefined,
-            boolean,
-            "text/event-stream"
-          >
-        >),
-        version: config?.version ?? "v2",
-      },
-      streamOptions
-    );
-  }
   /**
    * @internal
    */

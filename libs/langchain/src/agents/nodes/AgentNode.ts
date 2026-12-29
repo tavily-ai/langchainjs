@@ -22,7 +22,11 @@ import type { ToolCall } from "@langchain/core/messages/tool";
 import type { ClientTool, ServerTool } from "@langchain/core/tools";
 
 import { initChatModel } from "../../chat_models/universal.js";
-import { MultipleStructuredOutputsError, MiddlewareError } from "../errors.js";
+import {
+  MultipleStructuredOutputsError,
+  MiddlewareError,
+  StructuredOutputParsingError,
+} from "../errors.js";
 import { RunnableCallable } from "../RunnableCallable.js";
 import type { AgentLanguageModelLike as LanguageModelLike } from "../model.js";
 import {
@@ -160,7 +164,7 @@ export class AgentNode<
    * If the user selects a tool output:
    * - return a record of tools to extract structured output from the model's response
    *
-   * if the the user selects a native schema output or if the model supports JSON schema output:
+   * if the user selects a native schema output or if the model supports JSON schema output:
    * - return a provider strategy to extract structured output from the model's response
    *
    * @param model - The model to get the response format for.
@@ -237,7 +241,7 @@ export class AgentNode<
     config: RunnableConfig
   ) {
     /**
-     * Check if we just executed a returnDirect tool
+     * Check if we just executed a returnDirect tool successfully
      * If so, we should generate structured response (if needed) and stop
      */
     const lastMessage = state.messages.at(-1);
@@ -245,6 +249,7 @@ export class AgentNode<
       lastMessage &&
       ToolMessage.isInstance(lastMessage) &&
       lastMessage.name &&
+      lastMessage.status !== "error" &&
       this.#options.shouldReturnDirect.has(lastMessage.name)
     ) {
       return [new Command({ update: { messages: [] } })];
@@ -320,7 +325,13 @@ export class AgentNode<
    */
   #deriveModel() {
     if (typeof this.#options.model === "string") {
-      return initChatModel(this.#options.model);
+      // `openai:` model strings default to the Responses API; pass a model instance to opt out.
+      return initChatModel(
+        this.#options.model,
+        this.#options.model.startsWith("openai:")
+          ? { useResponsesApi: true }
+          : undefined
+      );
     }
 
     if (this.#options.model) {
@@ -407,6 +418,26 @@ export class AgentNode<
           structuredResponseFormat.strategy.parse(response);
         if (structuredResponse) {
           return { structuredResponse, messages: [response] };
+        }
+
+        /**
+         * If the model produced a terminal response (no tool calls) but the
+         * output failed to satisfy the provider strategy's schema, throw an
+         * informative error instead of silently exiting with
+         * `structuredResponse: undefined`. If tool calls are present, the
+         * agent loop continues and a subsequent terminal step will get
+         * another chance to produce a valid structured response.
+         */
+        if (!response.tool_calls || response.tool_calls.length === 0) {
+          const schemaTitle =
+            typeof structuredResponseFormat.strategy.schema?.title === "string"
+              ? structuredResponseFormat.strategy.schema.title
+              : "providerStrategy";
+          throw new StructuredOutputParsingError(
+            schemaTitle,
+            ["Model output did not satisfy the provided response schema."],
+            response
+          );
         }
 
         return response;
@@ -520,6 +551,14 @@ export class AgentNode<
           };
 
           /**
+           * Track the exact values thrown by the inner handler so an error this
+           * middleware merely propagated is not re-attributed to it as a
+           * MiddlewareError. Mirrors `wrapToolCall` in utils.ts, so the
+           * model-call and tool-call paths treat pass-through errors the same.
+           */
+          const downstreamErrors = new Set<unknown>();
+
+          /**
            * Create handler that validates tools and calls the inner handler
            */
           const handlerWithValidation = async (
@@ -624,7 +663,18 @@ export class AgentNode<
               };
             }
 
-            const innerHandlerResult = await innerHandler(normalizedReq);
+            let innerHandlerResult: InternalModelResponse<StructuredResponseFormat>;
+            try {
+              innerHandlerResult = await innerHandler(normalizedReq);
+            } catch (error) {
+              /**
+               * The error was raised below this middleware and only propagated
+               * through it. Record it so the outer catch re-throws it unchanged
+               * instead of wrapping it as a failure of this middleware.
+               */
+              downstreamErrors.add(error);
+              throw error;
+            }
 
             /**
              * Normalize Commands so middleware always sees AIMessage from handler().
@@ -670,12 +720,24 @@ export class AgentNode<
 
             if (AIMessage.isInstance(middlewareResponse)) {
               lastAiMessage = middlewareResponse;
-            } else if (isCommand(middlewareResponse)) {
+            } else if (
+              isCommand(middlewareResponse) &&
+              !collectedCommands.includes(middlewareResponse)
+            ) {
               collectedCommands.push(middlewareResponse);
             }
 
             return middlewareResponse;
           } catch (error) {
+            /**
+             * An error the inner handler raised and this middleware only
+             * re-threw keeps its identity, so `retryOn` and other consumers see
+             * it as thrown. Errors originating in the middleware are wrapped so
+             * MiddlewareError can still attribute the failure to it.
+             */
+            if (downstreamErrors.has(error)) {
+              throw error;
+            }
             throw MiddlewareError.wrap(error, currentMiddleware.name);
           }
         };
@@ -997,7 +1059,13 @@ export class AgentNode<
           kwargs: { method: "json_schema" },
           schema: structuredResponseFormat.strategy.schema,
         },
-        strict: resolvedStrict,
+
+        /**
+         * Don't force strict on tools: it makes Anthropic's combined grammar
+         * "too complex for compilation", and only OpenAI Chat Completions needs
+         * it (re-applied there). Honor an explicit override; else leave unset.
+         */
+        strict: preparedOptions?.modelSettings?.strict,
       });
     }
 

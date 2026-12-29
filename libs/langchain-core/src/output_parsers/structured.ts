@@ -4,6 +4,10 @@ import {
   FormatInstructionsOptions,
   OutputParserException,
 } from "./base.js";
+import { BaseMessage } from "../messages/index.js";
+import type { Callbacks } from "../callbacks/manager.js";
+import type { ChatGeneration, Generation } from "../outputs.js";
+import { throwIfRefused } from "./refusal.js";
 import {
   type InteropZodType,
   type InferInteropZodOutput,
@@ -99,6 +103,17 @@ ${JSON.stringify(toJsonSchema(this.schema))}
   }
 
   /**
+   * @throws {ModelRefusalError} If the model refused instead of answering.
+   */
+  override async parseResult(
+    generations: Generation[] | ChatGeneration[],
+    callbacks?: Callbacks
+  ): Promise<InferInteropZodOutput<T>> {
+    throwIfRefused(generations[0]);
+    return super.parseResult(generations, callbacks);
+  }
+
+  /**
    * Parses the given text according to the schema.
    * @param text The text to parse
    * @returns The parsed output.
@@ -129,6 +144,10 @@ ${JSON.stringify(toJsonSchema(this.schema))}
         text
       );
     }
+  }
+
+  protected override _baseMessageToString(message: BaseMessage): string {
+    return message.text;
   }
 }
 

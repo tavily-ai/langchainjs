@@ -32,6 +32,17 @@ import {
 export type $Expand<T> = T extends infer U ? { [K in keyof U]: U[K] } : never;
 
 /**
+ * Provider streaming marker for raw (non-JSON) tool input.
+ * Not part of the public {@link ToolCallChunk} type; integrations may attach
+ * `isCustomTool` at runtime and pass chunks typed as this alias.
+ */
+export type RawInputToolCallChunk = ToolCallChunk & { isCustomTool?: boolean };
+
+function chunkUsesRawInputArgs(chunk: ToolCallChunk): boolean {
+  return (chunk as RawInputToolCallChunk).isCustomTool === true;
+}
+
+/**
  * Extracts the explicitly declared keys from a type T.
  *
  * @template T - The type to extract keys from
@@ -344,6 +355,8 @@ function _contentBlockToString(
   }
 }
 
+const TOOL_CALL_ID_DISPLAY_LIMIT = 64;
+
 /**
  * This function is used by memory classes to get a string representation
  * of the chat message history, based on the message content and role.
@@ -356,6 +369,7 @@ function _contentBlockToString(
  * ```
  *
  * This avoids token inflation from metadata when stringifying message objects directly.
+ * Tool-call IDs longer than 64 characters are shortened only in the rendered string.
  */
 export function getBufferString(
   messages: BaseMessage[],
@@ -394,7 +408,21 @@ export function getBufferString(
     if (m.type === "ai") {
       const aiMessage = m as AIMessage;
       if (aiMessage.tool_calls && aiMessage.tool_calls.length > 0) {
-        message += JSON.stringify(aiMessage.tool_calls);
+        const toolCalls = aiMessage.tool_calls;
+        message += JSON.stringify(
+          toolCalls.some(
+            (call) => (call.id?.length ?? 0) > TOOL_CALL_ID_DISPLAY_LIMIT
+          )
+            ? toolCalls.map((call) =>
+                call.id && call.id.length > TOOL_CALL_ID_DISPLAY_LIMIT
+                  ? {
+                      ...call,
+                      id: `${call.id.slice(0, TOOL_CALL_ID_DISPLAY_LIMIT)}...`,
+                    }
+                  : call
+              )
+            : toolCalls
+        );
       } else if (
         aiMessage.additional_kwargs &&
         "function_call" in aiMessage.additional_kwargs
@@ -523,6 +551,80 @@ export function convertToChunk(message: BaseMessage) {
   }
 }
 
+// Whether `chunk` belongs to the group that `first` started.
+function matchesToolCallChunkGroup(
+  chunk: ToolCallChunk,
+  first: ToolCallChunk
+): boolean {
+  // If chunk has an id and index, match if both are present
+  if (
+    "id" in chunk &&
+    chunk.id &&
+    "index" in chunk &&
+    chunk.index !== undefined
+  ) {
+    return chunk.id === first.id && chunk.index === first.index;
+  }
+  // If chunk has an id, we match on id
+  if ("id" in chunk && chunk.id) {
+    return chunk.id === first.id;
+  }
+  // If chunk has an index, we match on index
+  if ("index" in chunk && chunk.index !== undefined) {
+    return chunk.index === first.index;
+  }
+  return false;
+}
+
+/**
+ * Groups `chunks` by the first earlier group they match, in order. A group is
+ * matched by its first chunk, which never changes, so the first group with a
+ * given id, index, or id and index is the one a scan of the groups finds.
+ * Looking it up in a map keeps the grouping linear in the number of chunks.
+ */
+function groupToolCallChunks(chunks: ToolCallChunk[]): ToolCallChunk[][] {
+  const groups: ToolCallChunk[][] = [];
+  const byIdAndIndex = new Map<unknown, Map<unknown, number>>();
+  const byId = new Map<unknown, number>();
+  const byIndex = new Map<unknown, number>();
+  for (const chunk of chunks) {
+    let group: number | undefined;
+    if (
+      "id" in chunk &&
+      chunk.id &&
+      "index" in chunk &&
+      chunk.index !== undefined
+    ) {
+      group = byIdAndIndex.get(chunk.id)?.get(chunk.index);
+    } else if ("id" in chunk && chunk.id) {
+      group = byId.get(chunk.id);
+    } else if ("index" in chunk && chunk.index !== undefined) {
+      group = byIndex.get(chunk.index);
+    }
+    // Map keys match NaN, which `===` never matches: confirm the match.
+    if (
+      group !== undefined &&
+      matchesToolCallChunkGroup(chunk, groups[group][0])
+    ) {
+      groups[group].push(chunk);
+      continue;
+    }
+    const position = groups.length;
+    groups.push([chunk]);
+    let byIndexForId = byIdAndIndex.get(chunk.id);
+    if (byIndexForId === undefined) {
+      byIndexForId = new Map();
+      byIdAndIndex.set(chunk.id, byIndexForId);
+    }
+    if (!byIndexForId.has(chunk.index)) {
+      byIndexForId.set(chunk.index, position);
+    }
+    if (!byId.has(chunk.id)) byId.set(chunk.id, position);
+    if (!byIndex.has(chunk.index)) byIndex.set(chunk.index, position);
+  }
+  return groups;
+}
+
 /**
  * Collapses an array of tool call chunks into complete tool calls.
  *
@@ -554,46 +656,27 @@ export function collapseToolCallChunks(chunks: ToolCallChunk[]): {
   tool_calls: ToolCall[];
   invalid_tool_calls: InvalidToolCall[];
 } {
-  const groupedToolCallChunks = chunks.reduce((acc, chunk) => {
-    const matchedChunkIndex = acc.findIndex(([match]) => {
-      // If chunk has an id and index, match if both are present
-      if (
-        "id" in chunk &&
-        chunk.id &&
-        "index" in chunk &&
-        chunk.index !== undefined
-      ) {
-        return chunk.id === match.id && chunk.index === match.index;
-      }
-      // If chunk has an id, we match on id
-      if ("id" in chunk && chunk.id) {
-        return chunk.id === match.id;
-      }
-      // If chunk has an index, we match on index
-      if ("index" in chunk && chunk.index !== undefined) {
-        return chunk.index === match.index;
-      }
-      return false;
-    });
-    if (matchedChunkIndex !== -1) {
-      acc[matchedChunkIndex].push(chunk);
-    } else {
-      acc.push([chunk]);
-    }
-    return acc;
-  }, [] as ToolCallChunk[][]);
+  const groupedToolCallChunks = groupToolCallChunks(chunks);
 
   const toolCalls: ToolCall[] = [];
   const invalidToolCalls: InvalidToolCall[] = [];
   for (const chunks of groupedToolCallChunks) {
     let parsedArgs: Record<string, unknown> | null = null;
+    const usesRawInputArgs = chunks.some(chunkUsesRawInputArgs);
     const name = chunks[0]?.name ?? "";
-    const joinedArgs = chunks
-      .map((c) => c.args || "")
-      .join("")
-      .trim();
+    const joinedArgsRaw = chunks.map((c) => c.args || "").join("");
+    const joinedArgs = usesRawInputArgs ? joinedArgsRaw : joinedArgsRaw.trim();
     const argsStr = joinedArgs.length ? joinedArgs : "{}";
-    const id = chunks[0]?.id;
+    const id = chunks.find((c) => c.id)?.id ?? chunks[0]?.id;
+    if (usesRawInputArgs && id) {
+      toolCalls.push({
+        name,
+        args: { input: joinedArgs },
+        id,
+        type: "tool_call",
+      });
+      continue;
+    }
     try {
       parsedArgs = parsePartialJson(argsStr);
       if (

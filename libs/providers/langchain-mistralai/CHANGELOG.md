@@ -1,5 +1,48 @@
 # @langchain/mistralai
 
+## 1.2.2
+
+### Patch Changes
+
+- [#11691](https://github.com/langchain-ai/langchainjs/pull/11691) [`86419f4`](https://github.com/langchain-ai/langchainjs/commit/86419f498a0cea2caa9334230d78f81ef042487e) Thanks [@byhow](https://github.com/byhow)! - Fix type errors surfaced by typechecking
+
+  - `@langchain/tavily`: the published type declarations imported
+    `InferInteropZodOutput` from `@langchain/core/dist/utils/types/zod.js`, a
+    path `@langchain/core` does not export, so the type could not be resolved.
+    It now comes from the public `@langchain/core/utils/types`.
+  - `@langchain/ibm` and `@langchain/mistralai` set `object` and `created` on
+    their OpenAI-shaped stream chunks. Neither field exists on
+    `OpenAICompletionsStreamChunk`, and nothing reads them, so both are removed.
+  - `@langchain/cloudflare`: `CloudflareWorkersAIEmbeddings` now throws a clear
+    error when Workers AI returns something other than a number matrix in
+    `data`, instead of returning it unchecked.
+
+## 1.2.1
+
+### Patch Changes
+
+- [#12252](https://github.com/langchain-ai/langchainjs/pull/12252) [`bbf8a1a`](https://github.com/langchain-ai/langchainjs/commit/bbf8a1af2c668223fd7ac570f0f5b3a4318e3095) Thanks [@thushanth-bengre-langchain](https://github.com/thushanth-bengre-langchain)! - Set `finish_reason` and `normalized_finish_reason` in `response_metadata` on `invoke` and streamed results (`model_length` normalizes to `length`, `error` to `error`); unmapped values normalize to `other`.
+
+## 1.2.0
+
+### Minor Changes
+
+- [#10924](https://github.com/langchain-ai/langchainjs/pull/10924) [`2e28115`](https://github.com/langchain-ai/langchainjs/commit/2e2811509d75af94f57cedcc3842f178f4c020d1) Thanks [@christian-bromann](https://github.com/christian-bromann)! - feat(mistralai): add native streamEvents event conversion
+
+## 1.1.0
+
+### Minor Changes
+
+- [#10873](https://github.com/langchain-ai/langchainjs/pull/10873) [`a74d574`](https://github.com/langchain-ai/langchainjs/commit/a74d574f7f086bea2f5c7a852e869f7d24be2f55) Thanks [@baptistejamin](https://github.com/baptistejamin)! - chore(mistralai): upgrade to @mistralai/mistralai v2
+
+  Also populates `response_metadata.model` on chat completions (was missing before).
+
+## 1.0.8
+
+### Patch Changes
+
+- [#10776](https://github.com/langchain-ai/langchainjs/pull/10776) [`20a9abe`](https://github.com/langchain-ai/langchainjs/commit/20a9abea23ffacf4ae8dc9a7aeec217143bbdeb6) Thanks [@hntrl](https://github.com/hntrl)! - fix(deps): remediate uuid vulnerability by removing direct uuid usage
+
 ## 1.0.7
 
 ### Patch Changes

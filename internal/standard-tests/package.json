@@ -18,21 +18,22 @@
   "homepage": "https://github.com/langchain-ai/langchainjs/tree/main/libs/langchain-standard-tests/",
   "scripts": {
     "build": "exit 0",
+    "build:compile": "tsc --noEmit --composite false --incremental false",
     "clean": "rm -rf .turbo"
   },
   "dependencies": {
-    "@jest/globals": "^30.3.0",
+    "@jest/globals": "^30.5.2",
     "@langchain/core": "workspace:^",
-    "zod": "^3.25.76 || ^4"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@langchain/tsconfig": "workspace:*",
-    "@tsconfig/recommended": "^1.0.3",
-    "dpdm": "^3.14.0",
-    "typescript": "~5.9.3"
+    "@tsconfig/recommended": "^1.0.14",
+    "dpdm": "^4.3.0",
+    "typescript": "~7.0.2"
   },
   "peerDependencies": {
-    "vitest": "^3.2.4"
+    "vitest": "^4.1.12"
   },
   "peerDependenciesMeta": {
     "vitest": {

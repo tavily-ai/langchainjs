@@ -1,5 +1,130 @@
 # @langchain/google-common
 
+## 2.3.12
+
+### Patch Changes
+
+- [#12617](https://github.com/langchain-ai/langchainjs/pull/12617) [`881c362`](https://github.com/langchain-ai/langchainjs/commit/881c362af7124eecb46c414ea9587c0e894f22f2) Thanks [@byhow](https://github.com/byhow)! - The experimental `MediaManager` no longer fetches web URLs by default and throws when no resolver can load a URI; add a `SimpleWebBlobStore` to its `resolvers` to opt in.
+
+## 2.3.11
+
+No changes in this release.
+
+## 2.3.10
+
+No changes in this release.
+
+## 2.3.9
+
+### Patch Changes
+
+- [#12367](https://github.com/langchain-ai/langchainjs/pull/12367) [`50dd27d`](https://github.com/langchain-ai/langchainjs/commit/50dd27d0f3788a97b122a63f5118484421dea9a6) Thanks [@jacoblee93](https://github.com/jacoblee93)! - fix(google): drop Gemini `cache_read` when it exceeds the prompt token count
+
+  With grounding (for example `googleSearch`) enabled, Gemini can report a
+  `cachedContentTokenCount` far larger than `promptTokenCount`. Cached tokens are
+  a subset of the prompt, so that value is impossible; passing it through as
+  `input_token_details.cache_read` inflated cache-read counts and cost in
+  LangSmith. The count is now dropped when it exceeds the prompt, matching
+  `langchain-google-genai` in Python.
+
+- [#12476](https://github.com/langchain-ai/langchainjs/pull/12476) [`425cf17`](https://github.com/langchain-ai/langchainjs/commit/425cf175729aad11ddf273ad39d33d1b28c097c1) Thanks [@thushanth-bengre-langchain](https://github.com/thushanth-bengre-langchain)! - chore(google-common): refresh model profiles from models.dev
+
+  Removes profiles for retired models that models.dev no longer lists: `gemini-2.0-flash`, `gemini-2.0-flash-lite`, `gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.5-flash-lite-preview-06-17`, `gemini-2.5-flash-lite-preview-09-2025`, `gemini-2.5-flash-preview-04-17`, `gemini-2.5-flash-preview-05-20`, `gemini-2.5-flash-preview-09-2025`, `gemini-2.5-pro`, `gemini-2.5-pro-preview-05-06`, `gemini-2.5-pro-preview-06-05`, `gemini-3-pro-preview`, `gemini-flash-latest`, `gemini-flash-lite-latest`, `openai/gpt-oss-20b-maas`, `zai-org/glm-4.7-maas`, `zai-org/glm-5-maas`. Their `profile` is now empty, so features that need profile data, such as fractional limits in `summarizationMiddleware`, no longer work with them.
+
+## 2.3.8
+
+No changes in this release.
+
+## 2.3.7
+
+### Patch Changes
+
+- [#12252](https://github.com/langchain-ai/langchainjs/pull/12252) [`bbf8a1a`](https://github.com/langchain-ai/langchainjs/commit/bbf8a1af2c668223fd7ac570f0f5b3a4318e3095) Thanks [@thushanth-bengre-langchain](https://github.com/thushanth-bengre-langchain)! - Set `finish_reason` and `normalized_finish_reason` in `response_metadata` on `invoke` and streamed results, and emit them on `message-finish`. `SAFETY`, `PROHIBITED_CONTENT` and `BLOCKLIST` normalize to `refusal`, `MALFORMED_FUNCTION_CALL` and `MALFORMED_RESPONSE` to `error`, and unmapped values to `other`.
+
+## 2.3.6
+
+### Patch Changes
+
+- [#12141](https://github.com/langchain-ai/langchainjs/pull/12141) [`4585842`](https://github.com/langchain-ai/langchainjs/commit/4585842d7e7d04ca14dc8976569c7984ad97218d) Thanks [@hntrl](https://github.com/hntrl)! - Only route Google chat models through the LangSmith gateway when no credentials are passed. Explicit `apiKey`, `authOptions`, `credentials`, or `googleAuthOptions` now go straight to Google.
+
+## 2.3.5
+
+### Patch Changes
+
+- [#12123](https://github.com/langchain-ai/langchainjs/pull/12123) [`a903bf5`](https://github.com/langchain-ai/langchainjs/commit/a903bf5e37b6ec9108424f7062c14fa5a31e2a36) Thanks [@hntrl](https://github.com/hntrl)! - Preserve streamed Claude tool-call arguments on replay and system prompt cache-control blocks on Vertex AI.
+
+## 2.3.4
+
+No changes in this release.
+
+## 2.3.3
+
+### Patch Changes
+
+- [#11988](https://github.com/langchain-ai/langchainjs/pull/11988) [`2a37b67`](https://github.com/langchain-ai/langchainjs/commit/2a37b672115a99136d645c3f96633d00421312d6) Thanks [@jacoblee93](https://github.com/jacoblee93)! - Backport LangSmith gateway routing to `ChatVertexAI` in the Node and web packages through `@langchain/google-common`, including streaming, custom gateway URLs, and explicit regional project configuration. Honor custom endpoints in Vertex Express requests.
+
+## 2.3.2
+
+## 2.3.1
+
+### Patch Changes
+
+- [#11266](https://github.com/langchain-ai/langchainjs/pull/11266) [`2750442`](https://github.com/langchain-ai/langchainjs/commit/2750442d9aad08446153b87a1f3ff334d7c30d21) Thanks [@jackjin1997](https://github.com/jackjin1997)! - fix Google tool choice modes sent to Vertex AI
+
+## 2.3.0
+
+### Patch Changes
+
+- [#11032](https://github.com/langchain-ai/langchainjs/pull/11032) [`477c75a`](https://github.com/langchain-ai/langchainjs/commit/477c75a97f4883f2ae9a40b83ca589405b8944cb) Thanks [@neuralmanacle](https://github.com/neuralmanacle)! - Fixes endpoint routing and parameter validation for the "eu" multi-region location.
+
+## 2.2.0
+
+### Minor Changes
+
+- [#10924](https://github.com/langchain-ai/langchainjs/pull/10924) [`2e28115`](https://github.com/langchain-ai/langchainjs/commit/2e2811509d75af94f57cedcc3842f178f4c020d1) Thanks [@christian-bromann](https://github.com/christian-bromann)! - feat(google-common): add native Gemini streamEvents event conversion
+
+### Patch Changes
+
+- [#10676](https://github.com/langchain-ai/langchainjs/pull/10676) [`de0958c`](https://github.com/langchain-ai/langchainjs/commit/de0958cdb1b2e31868b038ce48e149ebe7151ba7) Thanks [@jackjin1997](https://github.com/jackjin1997)! - Auto-set `toolConfig.includeServerSideToolInvocations` when a Gemini request mixes server-side built-in tools (e.g. `googleSearch`, `codeExecution`) with function declarations. The Gemini API requires this flag in that case and returns HTTP 400 without it.
+
+- [#10547](https://github.com/langchain-ai/langchainjs/pull/10547) [`3aff161`](https://github.com/langchain-ai/langchainjs/commit/3aff161e1ca9cc7e92277ad071e372e5b55a0c6e) Thanks [@alex-levkivskiy](https://github.com/alex-levkivskiy)! - fix(google-common): add Array.isArray guard in toolMessageToContent to prevent crash on plain object ToolMessage content
+
+## 2.1.31
+
+### Patch Changes
+
+- [#10872](https://github.com/langchain-ai/langchainjs/pull/10872) [`a640079`](https://github.com/langchain-ai/langchainjs/commit/a64007997a4940f51bba3c1c83dae89d1ccfb692) Thanks [@hntrl](https://github.com/hntrl)! - chore(deps): remove redundant @types/uuid declarations
+
+  Remove `@types/uuid` from package manifests that rely on `@langchain/core/utils/uuid` or do not require uuid type stubs directly, and refresh the lockfile entries accordingly.
+
+- [#9912](https://github.com/langchain-ai/langchainjs/pull/9912) [`7be1da4`](https://github.com/langchain-ai/langchainjs/commit/7be1da46ee1a2920b08212aeeed34dec57590d62) Thanks [@yukukotani](https://github.com/yukukotani)! - fix missing stream usage metadata on Gemini
+
+## 2.1.30
+
+### Patch Changes
+
+- [#10814](https://github.com/langchain-ai/langchainjs/pull/10814) [`dfec1b7`](https://github.com/langchain-ai/langchainjs/commit/dfec1b7f8b2c530a43f639dc79d4965a80ea4b79) Thanks [@hntrl](https://github.com/hntrl)! - fix(google): restore structured output parsing with includeRaw and reasoning blocks
+
+  Ensure structured output parsers read `BaseMessage` text content when `includeRaw: true`, so responses that include reasoning/thought blocks plus JSON text continue to parse correctly.
+
+## 2.1.29
+
+### Patch Changes
+
+- [#10776](https://github.com/langchain-ai/langchainjs/pull/10776) [`20a9abe`](https://github.com/langchain-ai/langchainjs/commit/20a9abea23ffacf4ae8dc9a7aeec217143bbdeb6) Thanks [@hntrl](https://github.com/hntrl)! - fix(deps): remediate uuid vulnerability by removing direct uuid usage
+
+- Updated dependencies [[`20a9abe`](https://github.com/langchain-ai/langchainjs/commit/20a9abea23ffacf4ae8dc9a7aeec217143bbdeb6)]:
+  - @langchain/core@1.1.42
+
+## 2.1.28
+
+### Patch Changes
+
+- [#10711](https://github.com/langchain-ai/langchainjs/pull/10711) [`2e9e696`](https://github.com/langchain-ai/langchainjs/commit/2e9e6969e248a53ede0659a41d0ac8dbaf291ab4) Thanks [@jacoblee93](https://github.com/jacoblee93)! - feat(core): Add chat model and llm invocation params to traced metadata
+
+- Updated dependencies [[`589f29c`](https://github.com/langchain-ai/langchainjs/commit/589f29ce844eb252c2d5e6b0f8d26de37763a0d7), [`2e9e696`](https://github.com/langchain-ai/langchainjs/commit/2e9e6969e248a53ede0659a41d0ac8dbaf291ab4)]:
+  - @langchain/core@1.1.41
+
 ## 2.1.27
 
 ### Patch Changes

@@ -4,11 +4,21 @@ import type { ToolCall } from "@langchain/core/messages/tool";
 import type * as Bedrock from "@aws-sdk/client-bedrock-runtime";
 import type { DocumentType as __DocumentType } from "@smithy/types";
 import { ChatGenerationChunk } from "@langchain/core/outputs";
-import {
-  MessageContentReasoningBlock,
-  MessageContentReasoningBlockReasoningTextPartial,
-  MessageContentReasoningBlockRedacted,
-} from "../types.js";
+import { MessageContentReasoningBlockRedacted } from "../types.js";
+import { getFinishReasonMetadata } from "./finish_reason.js";
+
+type AnthropicNativeUsage = {
+  usage?: { output_tokens_details?: { thinking_tokens?: unknown } };
+};
+
+export function getReasoningTokensFromAdditionalFields(
+  additionalModelResponseFields: __DocumentType | undefined
+): number | undefined {
+  const thinkingTokens = (
+    additionalModelResponseFields as AnthropicNativeUsage | undefined
+  )?.usage?.output_tokens_details?.thinking_tokens;
+  return typeof thinkingTokens === "number" ? thinkingTokens : undefined;
+}
 
 export function convertConverseMessageToLangChainMessage(
   message: Bedrock.Message,
@@ -31,15 +41,40 @@ export function convertConverseMessageToLangChainMessage(
   ) {
     requestId = responseMetadata.$metadata.requestId as string;
   }
+  const finishMetadata = getFinishReasonMetadata(responseMetadata.stopReason);
   let tokenUsage: UsageMetadata | undefined;
   if (responseMetadata.usage) {
-    const input_tokens = responseMetadata.usage.inputTokens ?? 0;
+    const cacheReadInputTokens =
+      responseMetadata.usage.cacheReadInputTokens ?? 0;
+    const cacheWriteInputTokens =
+      responseMetadata.usage.cacheWriteInputTokens ?? 0;
+    const inputTokenDetails = {
+      ...(responseMetadata.usage.cacheReadInputTokens !== undefined && {
+        cache_read: responseMetadata.usage.cacheReadInputTokens,
+      }),
+      ...(responseMetadata.usage.cacheWriteInputTokens !== undefined && {
+        cache_creation: responseMetadata.usage.cacheWriteInputTokens,
+      }),
+    };
+    const input_tokens =
+      (responseMetadata.usage.inputTokens ?? 0) +
+      cacheReadInputTokens +
+      cacheWriteInputTokens;
     const output_tokens = responseMetadata.usage.outputTokens ?? 0;
+    const reasoningTokens = getReasoningTokensFromAdditionalFields(
+      responseMetadata.additionalModelResponseFields
+    );
     tokenUsage = {
       input_tokens,
       output_tokens,
       total_tokens:
         responseMetadata.usage.totalTokens ?? input_tokens + output_tokens,
+      input_token_details: Object.keys(inputTokenDetails).length
+        ? inputTokenDetails
+        : undefined,
+      ...(reasoningTokens !== undefined && {
+        output_token_details: { reasoning: reasoningTokens },
+      }),
     };
   }
 
@@ -52,6 +87,7 @@ export function convertConverseMessageToLangChainMessage(
       content: message.content[0].text,
       response_metadata: {
         ...responseMetadata,
+        ...finishMetadata,
         model_provider: "bedrock-converse",
       },
       usage_metadata: tokenUsage,
@@ -74,11 +110,9 @@ export function convertConverseMessageToLangChainMessage(
         content.push({ type: "guard_content", guardContent: c.guardContent });
       } else if ("image" in c) {
         content.push({ type: "image", image: c.image });
-      } else if ("reasoningContent" in c) {
+      } else if ("reasoningContent" in c && c.reasoningContent) {
         content.push(
-          bedrockReasoningBlockToLangchainReasoningBlock(
-            c.reasoningContent as Bedrock.ReasoningContentBlock
-          )
+          bedrockReasoningBlockToLangchainReasoningBlock(c.reasoningContent)
         );
       } else if ("text" in c && typeof c.text === "string") {
         content.push({ type: "text", text: c.text });
@@ -106,6 +140,7 @@ export function convertConverseMessageToLangChainMessage(
       tool_calls: toolCalls.length ? toolCalls : undefined,
       response_metadata: {
         ...responseMetadata,
+        ...finishMetadata,
         model_provider: "bedrock-converse",
       },
       usage_metadata: tokenUsage,
@@ -121,10 +156,20 @@ export function handleConverseStreamContentBlockDelta(
     throw new Error("No delta found in content block.");
   }
   if (typeof contentBlockDelta.delta.text === "string") {
+    const index = contentBlockDelta.contentBlockIndex;
     return new ChatGenerationChunk({
       text: contentBlockDelta.delta.text,
       message: new AIMessageChunk({
-        content: contentBlockDelta.delta.text,
+        content:
+          index === undefined || index === 0
+            ? contentBlockDelta.delta.text
+            : [
+                {
+                  type: "text",
+                  text: contentBlockDelta.delta.text,
+                  index,
+                },
+              ],
       }),
     });
   } else if (contentBlockDelta.delta.toolUse) {
@@ -148,7 +193,8 @@ export function handleConverseStreamContentBlockDelta(
       message: new AIMessageChunk({
         content: [
           bedrockReasoningDeltaToLangchainPartialReasoningBlock(
-            contentBlockDelta.delta.reasoningContent
+            contentBlockDelta.delta.reasoningContent,
+            contentBlockDelta.contentBlockIndex
           ),
         ],
       }),
@@ -191,14 +237,34 @@ export function handleConverseStreamMetadata(
   metadata: Bedrock.ConverseStreamMetadataEvent,
   extra: {
     streamUsage: boolean;
+    reasoningTokens?: number;
   }
 ): ChatGenerationChunk {
-  const inputTokens = metadata.usage?.inputTokens ?? 0;
+  const cacheReadInputTokens = metadata.usage?.cacheReadInputTokens ?? 0;
+  const cacheWriteInputTokens = metadata.usage?.cacheWriteInputTokens ?? 0;
+  const inputTokenDetails = {
+    ...(metadata.usage?.cacheReadInputTokens !== undefined && {
+      cache_read: metadata.usage.cacheReadInputTokens,
+    }),
+    ...(metadata.usage?.cacheWriteInputTokens !== undefined && {
+      cache_creation: metadata.usage.cacheWriteInputTokens,
+    }),
+  };
+  const inputTokens =
+    (metadata.usage?.inputTokens ?? 0) +
+    cacheReadInputTokens +
+    cacheWriteInputTokens;
   const outputTokens = metadata.usage?.outputTokens ?? 0;
   const usage_metadata: UsageMetadata = {
     input_tokens: inputTokens,
     output_tokens: outputTokens,
     total_tokens: metadata.usage?.totalTokens ?? inputTokens + outputTokens,
+    input_token_details: Object.keys(inputTokenDetails).length
+      ? inputTokenDetails
+      : undefined,
+    ...(extra.reasoningTokens !== undefined && {
+      output_token_details: { reasoning: extra.reasoningTokens },
+    }),
   };
   return new ChatGenerationChunk({
     text: "",
@@ -215,21 +281,23 @@ export function handleConverseStreamMetadata(
 }
 
 export function bedrockReasoningDeltaToLangchainPartialReasoningBlock(
-  reasoningContent: Bedrock.ReasoningContentBlockDelta
-):
-  | MessageContentReasoningBlockReasoningTextPartial
-  | MessageContentReasoningBlockRedacted {
+  reasoningContent: Bedrock.ReasoningContentBlockDelta,
+  index?: number
+): ContentBlock.Reasoning | MessageContentReasoningBlockRedacted {
   const { text, redactedContent, signature } = reasoningContent;
   if (typeof text === "string") {
     return {
-      type: "reasoning_content",
-      reasoningText: { text },
+      type: "reasoning",
+      reasoning: text,
+      ...(index !== undefined ? { index } : {}),
     };
   }
-  if (signature) {
+  if (typeof signature === "string") {
     return {
-      type: "reasoning_content",
-      reasoningText: { signature },
+      type: "reasoning",
+      reasoning: "",
+      signature,
+      ...(index !== undefined ? { index } : {}),
     };
   }
   if (redactedContent) {
@@ -243,12 +311,15 @@ export function bedrockReasoningDeltaToLangchainPartialReasoningBlock(
 
 export function bedrockReasoningBlockToLangchainReasoningBlock(
   reasoningContent: Bedrock.ReasoningContentBlock
-): MessageContentReasoningBlock {
+): ContentBlock.Reasoning | MessageContentReasoningBlockRedacted {
   const { reasoningText, redactedContent } = reasoningContent;
-  if (reasoningText) {
+  if (reasoningText && typeof reasoningText.text === "string") {
     return {
-      type: "reasoning_content",
-      reasoningText: reasoningText as Required<Bedrock.ReasoningTextBlock>,
+      type: "reasoning",
+      reasoning: reasoningText.text,
+      ...(typeof reasoningText.signature === "string"
+        ? { signature: reasoningText.signature }
+        : {}),
     };
   }
 

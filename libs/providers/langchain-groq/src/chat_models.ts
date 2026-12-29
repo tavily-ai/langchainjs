@@ -1,6 +1,8 @@
 import { toJsonSchema } from "@langchain/core/utils/json_schema";
 import { NewTokenIndices } from "@langchain/core/callbacks/base";
 import { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager";
+import type { ChatModelStreamEvent } from "@langchain/core/language_models/event";
+import { convertOpenAICompletionsStream } from "@langchain/core/language_models/openai_completions_stream";
 import {
   BaseChatModel,
   BaseChatModelCallOptions,
@@ -44,7 +46,6 @@ import type {
   ChatCompletionCreateParamsStreaming,
   ChatCompletionTool,
 } from "groq-sdk/resources/chat/completions";
-import type { RequestOptions } from "groq-sdk/core";
 import { Runnable } from "@langchain/core/runnables";
 import {
   BaseLanguageModelInput,
@@ -78,6 +79,27 @@ import {
 } from "@langchain/core/language_models/structured_output";
 
 type ChatGroqToolType = BindToolsInput | ChatCompletionTool;
+
+// Core reads `normalized_finish_reason` but no longer maps provider values.
+const NORMALIZED_FINISH_REASONS: Record<string, string> = {
+  stop: "stop",
+  length: "length",
+  max_tokens: "length",
+  tool_calls: "tool_call",
+  function_call: "tool_call",
+  content_filter: "content_filter",
+};
+
+function finishReasonFields(
+  finishReason: string | null | undefined
+): Record<string, string> {
+  if (!finishReason) return {};
+  return {
+    finish_reason: finishReason,
+    normalized_finish_reason:
+      NORMALIZED_FINISH_REASONS[finishReason] ?? "other",
+  };
+}
 
 /**
  * Const list of fields that we'll pick from the `ChatCompletionCreateParams` interface
@@ -295,6 +317,14 @@ export interface ChatGroqInput extends BaseChatModelParams {
    * @see https://console.groq.com/docs/reasoning#options-for-reasoning-effort
    */
   reasoningEffort?: "none" | "default" | "low" | "medium" | "high" | null;
+
+  /**
+   * How the model outputs reasoning tokens: `"parsed"` returns them in a
+   * separate `reasoning` field, `"raw"` inline in `<think>` tags, and
+   * `"hidden"` not at all.
+   * @see https://console.groq.com/docs/reasoning
+   */
+  reasoningFormat?: ChatCompletionsAPI.ChatCompletionCreateParamsBase["reasoning_format"];
 }
 
 type GroqRoleEnum = "system" | "assistant" | "user" | "function";
@@ -1031,7 +1061,7 @@ export class ChatGroq extends BaseChatModel<
   );
   constructor(fields: ChatGroqInput);
   constructor(
-    modelOrFields?: string | ChatGroqInput,
+    modelOrFields: string | ChatGroqInput,
     fields?: Omit<ChatGroqInput, "model">
   ) {
     const params =
@@ -1057,7 +1087,6 @@ export class ChatGroq extends BaseChatModel<
       dangerouslyAllowBrowser: true,
       baseURL: params.baseUrl,
       timeout: params.timeout,
-      httpAgent: params.httpAgent,
       fetch: params.fetch,
       maxRetries: 0,
       defaultHeaders,
@@ -1081,6 +1110,7 @@ export class ChatGroq extends BaseChatModel<
     this.logitBias = params.logitBias;
     this.user = params.user;
     this.reasoningEffort = params.reasoningEffort;
+    this.reasoningFormat = params.reasoningFormat;
   }
 
   getLsParams(options: this["ParsedCallOptions"]): LangSmithParams {
@@ -1097,17 +1127,17 @@ export class ChatGroq extends BaseChatModel<
 
   async completionWithRetry(
     request: ChatCompletionCreateParamsStreaming,
-    options?: RequestOptions
+    options?: Groq.RequestOptions
   ): Promise<AsyncIterable<ChatCompletionsAPI.ChatCompletionChunk>>;
 
   async completionWithRetry(
     request: ChatCompletionCreateParamsNonStreaming,
-    options?: RequestOptions
+    options?: Groq.RequestOptions
   ): Promise<ChatCompletion>;
 
   async completionWithRetry(
     request: ChatCompletionCreateParams,
-    options?: RequestOptions
+    options?: Groq.RequestOptions
   ): Promise<
     AsyncIterable<ChatCompletionsAPI.ChatCompletionChunk> | ChatCompletion
   > {
@@ -1181,6 +1211,34 @@ export class ChatGroq extends BaseChatModel<
     });
   }
 
+  override async *_streamChatModelEvents(
+    messages: BaseMessage[],
+    options: this["ParsedCallOptions"],
+    _runManager?: CallbackManagerForLLMRun
+  ): AsyncGenerator<ChatModelStreamEvent> {
+    const params = this.invocationParams(options, { streaming: true });
+    const messagesMapped = convertMessagesToGroqParams(messages);
+    const response = await this.completionWithRetry(
+      { ...params, messages: messagesMapped, stream: true },
+      { signal: options?.signal, headers: options?.headers }
+    );
+    const abortableStream = async function* (
+      source: AsyncIterable<ChatCompletionsAPI.ChatCompletionChunk>,
+      signal?: AbortSignal
+    ) {
+      for await (const data of source) {
+        if (signal?.aborted) {
+          return;
+        }
+        yield data;
+      }
+    };
+    yield* convertOpenAICompletionsStream(
+      abortableStream(response, options.signal),
+      { streamUsage: true, provider: "groq" }
+    );
+  }
+
   override async *_streamResponseChunks(
     messages: BaseMessage[],
     options: this["ParsedCallOptions"],
@@ -1238,7 +1296,7 @@ export class ChatGroq extends BaseChatModel<
       // oxlint-disable-next-line @typescript-eslint/no-explicit-any
       const generationInfo: Record<string, any> = { ...newTokenIndices };
       if (choice.finish_reason != null) {
-        generationInfo.finish_reason = choice.finish_reason;
+        Object.assign(generationInfo, finishReasonFields(choice.finish_reason));
         // Only include system fingerprint in the last chunk for now
         // to avoid concatenation issues
         generationInfo.system_fingerprint = data.system_fingerprint;
@@ -1375,7 +1433,7 @@ export class ChatGroq extends BaseChatModel<
           ),
         };
         generation.generationInfo = {
-          ...(part.finish_reason ? { finish_reason: part.finish_reason } : {}),
+          ...finishReasonFields(part.finish_reason),
           ...(part.logprobs ? { logprobs: part.logprobs } : {}),
         };
         generations.push(generation);

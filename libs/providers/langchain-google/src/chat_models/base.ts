@@ -1,20 +1,16 @@
 import {
   BaseChatModel,
-  type BaseChatModelCallOptions,
+  ChatGenerationChunkAggregator,
   type LangSmithParams,
-  type BaseChatModelParams,
 } from "@langchain/core/language_models/chat_models";
 import {
   AIMessage,
   AIMessageChunk,
-  AIMessageChunkFields,
   BaseMessage,
-  type UsageMetadata,
 } from "@langchain/core/messages";
 import { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager";
-import { concat } from "@langchain/core/utils/stream";
-import { ChatGenerationChunk, ChatResult } from "@langchain/core/outputs";
-import { EventSourceParserStream } from "eventsource-parser/stream";
+import type { ChatModelStreamEvent } from "@langchain/core/language_models/event";
+import { ChatGenerationChunk, type ChatResult } from "@langchain/core/outputs";
 import type { BindToolsInput } from "@langchain/core/language_models/chat_models";
 import type { ModelProfile } from "@langchain/core/language_models/profile";
 import PROFILES from "./profiles.js";
@@ -23,141 +19,44 @@ import type {
   StructuredOutputMethodOptions,
 } from "@langchain/core/language_models/base";
 import { Runnable, RunnableLambda } from "@langchain/core/runnables";
-import {
-  toJsonSchema,
-  type JsonSchema7Type,
-} from "@langchain/core/utils/json_schema";
-import {
-  InteropZodType,
-  isInteropZodSchema,
-} from "@langchain/core/utils/types";
-
+import type { InteropZodType } from "@langchain/core/utils/types";
 import { ApiClient } from "../clients/index.js";
-import type { ChatGoogleFields } from "./types.js";
-import { SafeJsonEventParserStream } from "../utils/stream.js";
-import {
-  convertAIMessageToText,
-  convertGeminiCandidateToAIMessage,
-  convertGeminiGenerateContentResponseToUsageMetadata,
-  convertGeminiPartsToToolCalls,
-  convertMessagesToGeminiContents,
-  convertMessagesToGeminiSystemInstruction,
-} from "../converters/messages.js";
-import {
-  ConfigurationError,
-  MalformedOutputError,
-  NoCandidatesError,
-  PromptBlockedError,
-  RequestError,
-} from "../utils/errors.js";
-import {
-  convertToolsToGeminiTools,
-  convertToolChoiceToGeminiConfig,
-  schemaToGeminiParameters,
-} from "../converters/tools.js";
-import {
-  convertParamsToPlatformType,
-  convertFieldsToSpeechConfig,
-  convertFieldsToThinkingConfig,
-} from "../converters/params.js";
-import { Gemini } from "./api-types.js";
-import { subtractUsageMetadata } from "../utils/metadata.js";
-import {
-  isSerializableSchema,
-  SerializableSchema,
-} from "@langchain/core/utils/standard_schema";
+import type {
+  BaseChatGoogleParams,
+  BaseChatGoogleCallOptions,
+  GooglePlatformType,
+  GenerateContentApiHandlerParams,
+  InteractionsApiHandlerParams,
+} from "./types.js";
+import { ConfigurationError, MalformedOutputError } from "../utils/errors.js";
+import { usageMetadataToTokenUsage } from "../utils/metadata.js";
+import type { SerializableSchema } from "@langchain/core/utils/standard_schema";
 import {
   assembleStructuredOutputPipeline,
   createContentParser,
   createFunctionCallingParser,
 } from "@langchain/core/language_models/structured_output";
+import {
+  GoogleChatApiHandler,
+  GenerateContentApiHandler,
+  InteractionsApiHandler,
+} from "./handlers/index.js";
+import { convertParamsToPlatformType } from "../converters/shared/params.js";
+import {
+  applyGeminiGatewayParams,
+  getPlatformType,
+  hasVertexCredentials,
+  isGoogleApiEndpoint,
+  resolveGoogleApiVersion,
+  resolveGoogleEndpoint,
+} from "../utils/connection.js";
 
-export type GooglePlatformType = "gai" | "gcp";
-
-export function getPlatformType(
-  platform: GooglePlatformType | undefined,
-  hasApiKey: boolean
-): GooglePlatformType {
-  if (typeof platform !== "undefined") {
-    return platform;
-  } else if (hasApiKey) {
-    return "gai";
-  } else {
-    return "gcp";
-  }
-}
-
-function mapDetailToMediaResolution(
-  detail?: ChatGoogleFields["detail"]
-): Gemini.GenerationConfig["mediaResolution"] | undefined {
-  switch (detail) {
-    case "low":
-      return "MEDIA_RESOLUTION_LOW";
-    case "high":
-      return "MEDIA_RESOLUTION_HIGH";
-    default:
-      return undefined;
-  }
-}
-
-export interface BaseChatGoogleParams
-  extends BaseChatModelParams, ChatGoogleFields {
-  /**
-   * The name of the Gemini model to use.
-   *
-   * Example: "gemini-3-pro-preview"
-   */
-  model: string;
-
-  /**
-   * Optional. The API client implementation for making HTTP requests to the Gemini API.
-   * If not set, a default client will be used based on the runtime environment.
-   */
-  apiClient?: ApiClient;
-
-  /**
-   * Hostname for the API call (if this is running on GCP)
-   * Usually this is computed based on location and platformType.
-   **/
-  endpoint?: string;
-
-  /**
-   * Region where the LLM is stored (if this is running on GCP)
-   * Defaults to "global"
-   **/
-  location?: string;
-
-  /**
-   * The version of the API functions. Part of the path.
-   * Usually this is computed based on platformType.
-   **/
-  apiVersion?: string;
-
-  /**
-   * What platform to run the service on.
-   * If not specified, the class should determine this from other
-   * means. Either way, the platform actually used will be in
-   * the "platform" getter.
-   */
-  platformType?: GooglePlatformType;
-
-  /**
-   * For compatibility with Google's libraries, should this use Vertex?
-   * The "platformType" parmeter takes precedence.
-   */
-  vertexai?: boolean;
-
-  /**
-   * Backwards compatibility.
-   * @deprecated in favor of using `disableStreaming` or `.stream()`
-   */
-  streaming?: boolean;
-
-  streamUsage?: boolean;
-}
-
-export interface BaseChatGoogleCallOptions
-  extends BaseChatModelCallOptions, ChatGoogleFields {}
+export { applyGeminiGatewayParams, getPlatformType, isGoogleApiEndpoint };
+export type {
+  BaseChatGoogleParams,
+  BaseChatGoogleCallOptions,
+  GooglePlatformType,
+} from "./types.js";
 
 export abstract class BaseChatGoogle<
   CallOptions extends BaseChatGoogleCallOptions = BaseChatGoogleCallOptions,
@@ -174,13 +73,27 @@ export abstract class BaseChatGoogle<
 
   protected _endpoint?: string;
 
+  protected _customHeaders?: Record<string, string>;
+
   protected _location?: string;
 
   protected _apiVersion?: string;
 
   protected apiClient: ApiClient;
 
-  constructor(protected params: BaseChatGoogleParams) {
+  /**
+   * Whether requests go to Google's own API (Gemini API or Vertex AI),
+   * directly or through the LangSmith gateway.
+   * @internal
+   */
+  protected googleApiDefault: boolean;
+
+  constructor(
+    protected params: BaseChatGoogleParams & {
+      credentials?: unknown;
+      googleAuthOptions?: unknown;
+    }
+  ) {
     super(params);
     this._addVersion("@langchain/google", __PKG_VERSION__);
 
@@ -194,6 +107,8 @@ export abstract class BaseChatGoogle<
     this.model = params.model;
     this._platform = convertParamsToPlatformType(params);
     this._endpoint = params.endpoint;
+    this.googleApiDefault = isGoogleApiEndpoint(params.endpoint);
+    this._customHeaders = params.customHeaders;
     this._location = params.location;
     this._apiVersion = params.apiVersion;
 
@@ -220,17 +135,18 @@ export abstract class BaseChatGoogle<
   }
 
   protected get isVertexExpress(): boolean {
-    return this.platform === "gcp" && this.apiClient.hasApiKey();
+    return (
+      this.platform === "gcp" &&
+      this.apiClient.hasApiKey() &&
+      !hasVertexCredentials(this.params)
+    );
   }
 
   protected get apiVersion(): string {
-    if (typeof this._apiVersion !== "undefined") {
-      return this._apiVersion;
-    } else if (this.platform === "gai") {
-      return "v1beta";
-    } else {
-      return "v1";
-    }
+    return resolveGoogleApiVersion({
+      platform: this.platform,
+      apiVersion: this._apiVersion,
+    });
   }
 
   protected get location(): string {
@@ -238,26 +154,64 @@ export abstract class BaseChatGoogle<
   }
 
   protected get endpoint(): string {
-    if (typeof this._endpoint !== "undefined") {
-      return this._endpoint;
-    } else if (this.platform === "gai") {
-      return "generativelanguage.googleapis.com";
-    } else if (this.isVertexExpress) {
-      return "aiplatform.googleapis.com";
-    } else if (this.location === "global") {
-      // See https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/locations#use_the_global_endpoint
-      return "aiplatform.googleapis.com";
-    } else {
-      return `${this.location}-aiplatform.googleapis.com`;
-    }
+    return resolveGoogleEndpoint({
+      platform: this.platform,
+      endpoint: this._endpoint,
+      location: this.location,
+      isVertexExpress: this.isVertexExpress,
+    });
   }
 
   protected get publisher(): string {
     return "google";
   }
 
-  protected get urlMethod(): string {
-    return this.streaming ? "streamGenerateContent?alt=sse" : "generateContent";
+  protected _apiHandler?: GoogleChatApiHandler;
+
+  protected _handlerParams?: GenerateContentApiHandlerParams &
+    InteractionsApiHandlerParams;
+
+  protected syncHandlerParams(): GenerateContentApiHandlerParams &
+    InteractionsApiHandlerParams {
+    const nextParams: GenerateContentApiHandlerParams &
+      InteractionsApiHandlerParams = {
+      ...this.params,
+      model: this.model,
+      platform: this.platform,
+      endpoint: this.endpoint,
+      location: this.location,
+      apiVersion: this.apiVersion,
+      isVertexExpress: this.isVertexExpress,
+      publisher: this.publisher,
+      streaming: this.streaming,
+      streamUsage: this.streamUsage,
+      customHeaders: this._customHeaders,
+      apiClient: this.apiClient,
+      caller: this.caller,
+    };
+    if (this._handlerParams) {
+      return Object.assign(this._handlerParams, nextParams);
+    }
+    this._handlerParams = nextParams;
+    return this._handlerParams;
+  }
+
+  protected get apiHandler(): GoogleChatApiHandler {
+    const handlerParams = this.syncHandlerParams();
+    if (!this._apiHandler) {
+      const handlerConfig = this.params.apiHandler ?? "generateContent";
+
+      if (typeof handlerConfig === "function") {
+        this._apiHandler = handlerConfig(handlerParams);
+      } else if (handlerConfig === "generateContent") {
+        this._apiHandler = new GenerateContentApiHandler(handlerParams);
+      } else if (handlerConfig === "interactions") {
+        this._apiHandler = new InteractionsApiHandler(handlerParams);
+      } else {
+        throw new ConfigurationError(`Unknown apiHandler: ${handlerConfig}`);
+      }
+    }
+    return this._apiHandler;
   }
 
   /**
@@ -277,122 +231,45 @@ export abstract class BaseChatGoogle<
     return PROFILES[this.model] ?? {};
   }
 
-  protected async buildUrlGemini(urlMethod?: string): Promise<string> {
-    return `https://${this.endpoint}/${this.apiVersion}/models/${this.model}:${
-      urlMethod ?? this.urlMethod
-    }`;
+  async buildUrl(urlMethod?: string): Promise<string> {
+    return this.apiHandler.buildUrl(urlMethod);
   }
 
-  protected async buildUrlVertexExpress(urlMethod?: string): Promise<string> {
-    return `https://${this.endpoint}/${this.apiVersion}/publishers/${
-      this.publisher
-    }/models/${this.model}:${urlMethod ?? this.urlMethod}`;
-  }
-
-  protected async buildUrlVertexLocation(urlMethod?: string): Promise<string> {
-    const projectId = await this.apiClient.getProjectId();
-    return `https://${this.endpoint}/${
-      this.apiVersion
-    }/projects/${projectId}/locations/${this.location}/publishers/${
-      this.publisher
-    }/models/${this.model}:${urlMethod ?? this.urlMethod}`;
-  }
-
-  protected async buildUrlVertex(urlMethod?: string): Promise<string> {
-    if (this.isVertexExpress) {
-      return this.buildUrlVertexExpress(urlMethod);
-    } else {
-      return this.buildUrlVertexLocation(urlMethod);
-    }
-  }
-
-  protected async buildUrl(urlMethod?: string): Promise<string> {
-    switch (this.platform) {
-      case "gai":
-        return this.buildUrlGemini(urlMethod);
-      default:
-        return this.buildUrlVertex(urlMethod);
-    }
-  }
-
-  override invocationParams(options: this["ParsedCallOptions"]) {
-    const fields = combineGoogleChatModelFields(this.params, options);
-    const mediaResolution =
-      fields.mediaResolution ?? mapDetailToMediaResolution(fields.detail);
-
-    // Convert tools to Gemini format
-    const tools = fields.tools
-      ? convertToolsToGeminiTools(fields.tools)
-      : undefined;
-
-    // Convert tool choice to Gemini function calling config
-    const toolConfig = convertToolChoiceToGeminiConfig(
-      options.tool_choice,
-      !!(tools && tools.length > 0)
-    );
-
-    let responseJsonSchema:
-      | JsonSchema7Type
-      | Record<string, unknown>
-      | undefined;
-    let responseMimeType: string | undefined;
-
-    if (fields.responseSchema) {
-      // Convert Zod schema to JSON Schema if needed
-      if (
-        isInteropZodSchema(fields.responseSchema) ||
-        isSerializableSchema(fields.responseSchema)
-      ) {
-        responseJsonSchema = toJsonSchema(fields.responseSchema);
-      } else {
-        responseJsonSchema = fields.responseSchema as Record<string, unknown>;
-      }
-      // Automatically set responseMimeType to "application/json" when schema is provided
-      responseMimeType = "application/json";
-    }
-
-    return {
-      ...(tools && tools.length > 0 ? { tools } : {}),
-      ...(toolConfig ? { toolConfig } : {}),
-      safetySettings: fields.safetySettings,
-      generationConfig: {
-        temperature: fields.temperature,
-        topP: fields.topP,
-        topK: fields.topK,
-        maxOutputTokens: fields.maxOutputTokens,
-        presencePenalty: fields.presencePenalty,
-        frequencyPenalty: fields.frequencyPenalty,
-        stopSequences: fields.stopSequences,
-        ...(responseMimeType ? { responseMimeType } : {}),
-        ...(responseJsonSchema ? { responseJsonSchema } : {}),
-        ...(fields.responseModalities && fields.responseModalities.length > 0
-          ? { responseModalities: fields.responseModalities }
-          : {}),
-        candidateCount: 1,
-        seed: fields.seed,
-        responseLogprobs: fields.responseLogprobs,
-        logprobs: fields.logprobs,
-        ...(fields.enableEnhancedCivicAnswers !== undefined
-          ? { enableEnhancedCivicAnswers: fields.enableEnhancedCivicAnswers }
-          : {}),
-        thinkingConfig: convertFieldsToThinkingConfig(this.model, fields),
-        speechConfig: convertFieldsToSpeechConfig(fields),
-        ...(fields.imageConfig ? { imageConfig: fields.imageConfig } : {}),
-        ...(mediaResolution ? { mediaResolution } : {}),
-      },
-    };
+  override invocationParams(
+    options: this["ParsedCallOptions"]
+  ): Record<string, unknown> {
+    return this.apiHandler.invocationParams(options) as Record<string, unknown>;
   }
 
   getLsParams(options: this["ParsedCallOptions"]): LangSmithParams {
-    const params = this.invocationParams(options);
     return {
       ls_provider: this.platform === "gcp" ? "google_vertexai" : "google_genai",
       ls_model_name: this.model,
       ls_model_type: "chat",
-      ls_temperature: params.generationConfig?.temperature ?? undefined,
-      ls_max_tokens: params.generationConfig?.maxOutputTokens ?? undefined,
-      ls_stop: options.stop,
+      ls_temperature: options?.temperature ?? this.params.temperature,
+      ls_max_tokens: options?.maxOutputTokens ?? this.params.maxOutputTokens,
+      ls_stop:
+        options?.stopSequences ?? options?.stop ?? this.params.stopSequences,
     };
+  }
+
+  getHeaders(options?: this["ParsedCallOptions"]): HeadersInit {
+    return this.apiHandler.getHeaders(options);
+  }
+
+  /**
+   * Require a finish signal by default only on Google's own API.
+   *
+   * Gemini ends every complete `generateContent` stream with a candidate that
+   * carries a `finishReason`, and every complete Interactions stream with a
+   * terminal status. A custom endpoint may not, and neither may a custom
+   * `apiHandler` factory, which builds its own chunks.
+   */
+  protected override _requiresFinishSignal(): boolean {
+    return (
+      this.requireFinishSignal ??
+      (this.googleApiDefault && typeof this.params.apiHandler !== "function")
+    );
   }
 
   async _generate(
@@ -406,10 +283,15 @@ export abstract class BaseChatGoogle<
         options,
         runManager
       );
-      let finalChunk: ChatGenerationChunk | null = null;
+      const aggregator = new ChatGenerationChunkAggregator();
       for await (const chunk of stream) {
-        finalChunk = !finalChunk ? chunk : concat(finalChunk, chunk);
+        aggregator.add(chunk);
       }
+      const finalChunk = aggregator.result();
+      // This path aggregates the stream itself, so run the checks that the
+      // base class runs on its own streaming paths.
+      options.signal?.throwIfAborted();
+      this._throwIfStreamIncomplete(finalChunk);
       if (
         typeof finalChunk?.message?.content === "string" &&
         typeof (
@@ -422,94 +304,30 @@ export abstract class BaseChatGoogle<
             .originalTextContentBlock as Record<string, unknown>
         ).text = finalChunk.message.content;
       }
+      const usageMetadata = (finalChunk?.message as AIMessageChunk | undefined)
+        ?.usage_metadata;
       return {
         generations: finalChunk ? [finalChunk] : [],
+        ...(usageMetadata
+          ? {
+              llmOutput: {
+                tokenUsage: usageMetadataToTokenUsage(usageMetadata),
+                usageMetadata,
+              },
+            }
+          : {}),
       };
     }
 
-    const url = await this.buildUrl();
-    const body = {
-      ...this.invocationParams(options),
-      systemInstruction: convertMessagesToGeminiSystemInstruction(messages),
-      contents: convertMessagesToGeminiContents(messages),
-    };
+    return this.apiHandler.generate(messages, options, runManager);
+  }
 
-    const moduleName = this.constructor.name;
-    await runManager?.handleCustomEvent(`google-request-${moduleName}`, {
-      url,
-      body,
-    });
-
-    const response = await this.apiClient.fetch(
-      new Request(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(body),
-        signal: options.signal,
-      })
-    );
-
-    if (!response.ok) {
-      const error = await RequestError.fromResponse(response);
-      await runManager?.handleCustomEvent(`google-response-${moduleName}`, {
-        error,
-      });
-      throw error;
-    }
-
-    const data: Gemini.GenerateContentResponse = await response.json();
-    await runManager?.handleCustomEvent(`google-response-${moduleName}`, {
-      data,
-      url: response.url,
-      headers: response.headers,
-      status: response.status,
-      statusText: response.statusText,
-    });
-
-    // Check for prompt feedback errors
-    if (data.promptFeedback?.blockReason) {
-      throw PromptBlockedError.fromPromptFeedback(data.promptFeedback);
-    }
-
-    // Check if we have candidates
-    if (!data.candidates || data.candidates.length === 0) {
-      throw new NoCandidatesError();
-    }
-
-    // Use the first candidate
-    const candidate = data.candidates[0];
-    const message = convertGeminiCandidateToAIMessage(candidate);
-
-    // Extract text content from the message
-    const text = convertAIMessageToText(message);
-
-    const usageMetadata =
-      convertGeminiGenerateContentResponseToUsageMetadata(data);
-    message.usage_metadata = usageMetadata;
-
-    return {
-      generations: [
-        {
-          text,
-          message,
-          generationInfo: {
-            finishReason: candidate.finishReason,
-            finishMessage: candidate.finishMessage,
-            safetyRatings: candidate.safetyRatings,
-            citationMetadata: candidate.citationMetadata,
-            tokenCount: candidate.tokenCount,
-          },
-        },
-      ],
-      llmOutput: {
-        tokenUsage: usageMetadata,
-        model: data.modelVersion,
-        responseId: data.responseId,
-        usageMetadata,
-      },
-    };
+  override async *_streamChatModelEvents(
+    messages: BaseMessage[],
+    options: this["ParsedCallOptions"],
+    runManager?: CallbackManagerForLLMRun
+  ): AsyncGenerator<ChatModelStreamEvent> {
+    yield* this.apiHandler.streamChatModelEvents(messages, options, runManager);
   }
 
   async *_streamResponseChunks(
@@ -517,162 +335,7 @@ export abstract class BaseChatGoogle<
     options: this["ParsedCallOptions"],
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
-    const streamUsage: boolean = this.streamUsage ?? true;
-
-    const body = {
-      ...this.invocationParams(options),
-      systemInstruction: convertMessagesToGeminiSystemInstruction(messages),
-      contents: convertMessagesToGeminiContents(messages),
-    };
-
-    const url = await this.buildUrl("streamGenerateContent?alt=sse");
-    const moduleName = this.constructor.name;
-    await runManager?.handleCustomEvent(`google-request-${moduleName}`, {
-      url,
-      body,
-    });
-
-    const response = await this.apiClient.fetch(
-      new Request(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(body),
-        signal: options.signal,
-      })
-    );
-
-    await runManager?.handleCustomEvent(`google-response-${moduleName}`, {
-      url: response.url,
-      headers: response.headers,
-      status: response.status,
-      statusText: response.statusText,
-    });
-
-    if (!response.ok) {
-      const error = await RequestError.fromResponse(response);
-      await runManager?.handleCustomEvent(`google-response-${moduleName}`, {
-        error,
-      });
-      throw error;
-    }
-
-    if (response.body) {
-      let previousUsage: UsageMetadata | undefined;
-      const stream = response.body
-        .pipeThrough(new TextDecoderStream())
-        .pipeThrough(new EventSourceParserStream())
-        .pipeThrough(
-          new SafeJsonEventParserStream<Gemini.GenerateContentResponse>()
-        )
-        .pipeThrough(
-          new TransformStream<
-            Gemini.GenerateContentResponse,
-            ChatGenerationChunk
-          >({
-            transform(chunk, controller) {
-              // oxlint-disable-next-line no-void
-              void runManager?.handleCustomEvent(`google-chunk-${moduleName}`, {
-                chunk,
-              });
-              if (chunk === null) {
-                controller.enqueue(
-                  new ChatGenerationChunk({
-                    text: "",
-                    message: new AIMessageChunk({ content: "" }),
-                    generationInfo: { finishReason: "stop" },
-                  })
-                );
-                return;
-              }
-
-              // Extract text delta from the chunk
-              const candidate = chunk.candidates?.[0];
-              if (!candidate) {
-                return;
-              }
-
-              const message = convertGeminiCandidateToAIMessage(candidate);
-              const text = convertAIMessageToText(message);
-
-              const parts = candidate.content?.parts ?? [];
-              const toolCalls = convertGeminiPartsToToolCalls(parts);
-
-              // Only emit if we have content
-              if (parts.length > 0 || candidate.finishReason) {
-                const messageChunkParams: AIMessageChunkFields = {
-                  content: message.content,
-                  tool_calls: toolCalls,
-                  response_metadata: {
-                    model_provider: "google",
-                  },
-                  additional_kwargs: {
-                    ...(message.additional_kwargs.originalTextContentBlock
-                      ? {
-                          originalTextContentBlock:
-                            message.additional_kwargs.originalTextContentBlock,
-                        }
-                      : {}),
-                    ...(candidate.finishReason
-                      ? {
-                          finishReason: candidate.finishReason,
-                          finishMessage: candidate.finishMessage,
-                        }
-                      : {}),
-                  },
-                };
-
-                if (chunk?.usageMetadata && streamUsage) {
-                  const cumulative =
-                    convertGeminiGenerateContentResponseToUsageMetadata(chunk);
-                  messageChunkParams.usage_metadata = subtractUsageMetadata(
-                    cumulative,
-                    previousUsage
-                  );
-                  previousUsage = cumulative;
-                }
-                const messageChunk = new AIMessageChunk(messageChunkParams);
-
-                controller.enqueue(
-                  new ChatGenerationChunk({
-                    text: text,
-                    message: messageChunk,
-                    generationInfo: {
-                      ...(candidate.finishReason && {
-                        finishReason: candidate.finishReason,
-                        finishMessage: candidate.finishMessage,
-                      }),
-                      ...(candidate.safetyRatings && {
-                        safetyRatings: candidate.safetyRatings,
-                      }),
-                    },
-                  })
-                );
-              }
-            },
-          })
-        );
-
-      const reader = stream.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          yield value;
-          await runManager?.handleLLMNewToken(
-            value.text ?? "",
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            { chunk: value }
-          );
-        }
-      } finally {
-        reader.releaseLock();
-      }
-    }
+    yield* this.apiHandler.streamResponseChunks(messages, options, runManager);
   }
 
   /**
@@ -803,45 +466,11 @@ export abstract class BaseChatGoogle<
         }
       );
     } else if (method === "functionCalling") {
-      // Use function calling mode
-      let functionName = name ?? "extract";
-      let geminiFunctionDeclaration: Gemini.Tools.FunctionDeclaration;
+      const { tools, toolChoice, functionName } =
+        this.apiHandler.formatStructuredOutputTool(schema, { name });
 
-      if (isInteropZodSchema(schema) || isSerializableSchema(schema)) {
-        const jsonSchema = schemaToGeminiParameters(schema);
-        const description =
-          typeof jsonSchema.description === "string"
-            ? jsonSchema.description
-            : "A function available to call.";
-        geminiFunctionDeclaration = {
-          name: functionName,
-          description,
-          parameters: jsonSchema as Gemini.Tools.Schema,
-        };
-      } else if (
-        typeof schema.name === "string" &&
-        typeof schema.parameters === "object" &&
-        schema.parameters != null
-      ) {
-        geminiFunctionDeclaration = schema as Gemini.Tools.FunctionDeclaration;
-        functionName = schema.name;
-      } else {
-        // We are providing the schema for *just* the parameters
-        const parameters = schemaToGeminiParameters(schema);
-        geminiFunctionDeclaration = {
-          name: functionName,
-          description: (schema as { description?: string }).description ?? "",
-          parameters,
-        };
-      }
-
-      const tools: Gemini.Tool[] = [
-        {
-          functionDeclarations: [geminiFunctionDeclaration],
-        },
-      ];
       llm = this.bindTools(tools).withConfig({
-        tool_choice: functionName,
+        tool_choice: toolChoice,
       } as Partial<CallOptions>);
 
       outputParser = createFunctionCallingParser(schema, functionName);
@@ -860,53 +489,4 @@ export abstract class BaseChatGoogle<
         : "ChatGoogleStructuredOutput"
     );
   }
-}
-
-type CombinableFields = Omit<BaseChatGoogleParams, "model">;
-
-export function combineGoogleChatModelFields(
-  a: CombinableFields,
-  b: CombinableFields,
-  ...rest: CombinableFields[]
-): CombinableFields {
-  const combined: CombinableFields = {
-    temperature: b.temperature ?? a.temperature,
-    topP: b.topP ?? a.topP,
-    topK: b.topK ?? a.topK,
-    maxOutputTokens: b.maxOutputTokens ?? a.maxOutputTokens,
-    presencePenalty: b.presencePenalty ?? a.presencePenalty,
-    frequencyPenalty: b.frequencyPenalty ?? a.frequencyPenalty,
-    stopSequences: b.stopSequences ?? a.stopSequences,
-    seed: b.seed ?? a.seed,
-    responseLogprobs: b.responseLogprobs ?? a.responseLogprobs,
-    logprobs: b.logprobs ?? a.logprobs,
-    safetySettings: b.safetySettings ?? a.safetySettings,
-    responseSchema: b.responseSchema ?? a.responseSchema,
-    tools: b.tools ?? a.tools,
-    responseModalities: b.responseModalities ?? a.responseModalities,
-    enableEnhancedCivicAnswers:
-      b.enableEnhancedCivicAnswers ?? a.enableEnhancedCivicAnswers,
-    speechConfig: b.speechConfig ?? a.speechConfig,
-    imageConfig: b.imageConfig ?? a.imageConfig,
-    mediaResolution: b.mediaResolution ?? a.mediaResolution,
-    detail: b.detail ?? a.detail,
-    maxReasoningTokens: b.maxReasoningTokens ?? a.maxReasoningTokens,
-    thinkingBudget: b.thinkingBudget ?? a.thinkingBudget,
-    reasoningEffort: b.reasoningEffort ?? a.reasoningEffort,
-    thinkingLevel: b.thinkingLevel ?? a.thinkingLevel,
-  };
-  if (rest.length > 0) {
-    return combineGoogleChatModelFields(combined, rest[0], ...rest.slice(1));
-  }
-  return combined;
-}
-
-export function getGoogleChatModelParams<TParams extends BaseChatGoogleParams>(
-  modelOrParams: string | TParams,
-  paramsArg?: Omit<TParams, "model">
-): TParams {
-  const model =
-    typeof modelOrParams === "string" ? modelOrParams : modelOrParams.model;
-  const params = typeof modelOrParams === "string" ? paramsArg : modelOrParams;
-  return { model, ...params } as TParams;
 }

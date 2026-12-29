@@ -230,6 +230,7 @@ describe("openaiTranslator", () => {
         },
         {
           type: "server_tool_call_result",
+          name: "code_interpreter",
           toolCallId: "call_456",
           status: "success",
           output: {
@@ -356,6 +357,7 @@ describe("openaiTranslator", () => {
         },
         {
           type: "server_tool_call_result",
+          name: "web_search",
           toolCallId: "ws_abc123",
           status: "success",
           output: {},
@@ -395,6 +397,7 @@ describe("openaiTranslator", () => {
         },
         {
           type: "server_tool_call_result",
+          name: "web_search",
           toolCallId: "ws_abc456",
           status: "success",
           output: {
@@ -408,6 +411,104 @@ describe("openaiTranslator", () => {
       ];
 
       expect(message.contentBlocks).toEqual(expected);
+    });
+
+    describe("web_search_call page actions", () => {
+      const searchItem = {
+        type: "web_search_call",
+        id: "ws_search",
+        status: "completed",
+        action: {
+          type: "search",
+          query: "langchain release notes",
+          sources: [{ type: "url", url: "https://example.com/releases" }],
+        },
+      };
+      const openPageItem = {
+        type: "web_search_call",
+        id: "ws_open",
+        status: "completed",
+        action: { type: "open_page", url: "https://example.com/releases" },
+      };
+      const findItem = {
+        type: "web_search_call",
+        id: "ws_find",
+        status: "completed",
+        action: {
+          type: "find",
+          url: "https://example.com/releases",
+          pattern: "v1.0",
+        },
+      };
+
+      const callArgs = (blocks: Array<ContentBlock.Standard>) =>
+        blocks
+          .filter((block) => block.type === "server_tool_call")
+          .map((block) => [block.id, block.args]);
+
+      it("keeps the query of a search action", () => {
+        const message = new AIMessage({
+          content: [],
+          additional_kwargs: { tool_outputs: [searchItem] },
+          response_metadata: { model_provider: "openai" },
+        });
+        expect(callArgs(message.contentBlocks)).toEqual([
+          ["ws_search", { query: "langchain release notes" }],
+        ]);
+      });
+
+      it("includes the url of an open_page action", () => {
+        const message = new AIMessage({
+          content: [],
+          additional_kwargs: { tool_outputs: [openPageItem] },
+          response_metadata: { model_provider: "openai" },
+        });
+        expect(message.contentBlocks).toEqual([
+          {
+            type: "server_tool_call",
+            name: "web_search",
+            id: "ws_open",
+            args: { url: "https://example.com/releases" },
+          },
+          {
+            type: "server_tool_call_result",
+            name: "web_search",
+            toolCallId: "ws_open",
+            status: "success",
+            output: { action: openPageItem.action },
+          },
+        ]);
+      });
+
+      it("includes the url of a find action", () => {
+        const message = new AIMessage({
+          content: [],
+          additional_kwargs: { tool_outputs: [findItem] },
+          response_metadata: { model_provider: "openai" },
+        });
+        expect(callArgs(message.contentBlocks)).toEqual([
+          ["ws_find", { url: "https://example.com/releases" }],
+        ]);
+      });
+
+      it("includes the url when page actions are streamed as chunks", () => {
+        // ChatOpenAI emits each finished output item as its own chunk
+        const chunks = [searchItem, openPageItem, findItem].map(
+          (item) =>
+            new AIMessageChunk({
+              content: [],
+              additional_kwargs: { tool_outputs: [item] },
+              response_metadata: { model_provider: "openai" },
+            })
+        );
+        expect(
+          callArgs(chunks.flatMap((chunk) => chunk.contentBlocks))
+        ).toEqual([
+          ["ws_search", { query: "langchain release notes" }],
+          ["ws_open", { url: "https://example.com/releases" }],
+          ["ws_find", { url: "https://example.com/releases" }],
+        ]);
+      });
     });
 
     it("should translate multiple web_search_call items to multiple server_tool_call blocks", () => {
@@ -484,6 +585,7 @@ describe("openaiTranslator", () => {
         },
         {
           type: "server_tool_call_result",
+          name: "file_search",
           toolCallId: "fs_abc123",
           status: "success",
           output: {
@@ -532,6 +634,7 @@ describe("openaiTranslator", () => {
       });
       expect(serverToolCallResult).toEqual({
         type: "server_tool_call_result",
+        name: "file_search",
         toolCallId: "fs_abc456",
         status: "success",
         output: {},
@@ -558,6 +661,7 @@ describe("openaiTranslator", () => {
 
       expect(result).toEqual({
         type: "server_tool_call_result",
+        name: "web_search",
         toolCallId: "ws_fail",
         status: "error",
         output: {},
@@ -684,6 +788,7 @@ describe("openaiTranslator", () => {
       expect(result).toBeDefined();
       expect(result.status).toBe("success");
       expect(result.toolCallId).toBe("tso_001");
+      expect(result).toHaveProperty("name", "tool_search");
       expect(result.output).toEqual({
         tools: [
           {
@@ -699,6 +804,224 @@ describe("openaiTranslator", () => {
         name: "tool_search",
         execution: "server",
       });
+    });
+
+    it("should derive multiple, correctly-ordered reasoning blocks from response_metadata.output", () => {
+      // additional_kwargs.reasoning (here, deliberately stale) holds only
+      // one item, so multi-item turns must derive from response.output.
+      const message = new AIMessage({
+        content: [],
+        tool_calls: [
+          { id: "call_1", name: "add", args: { a: 1, b: 2 } },
+          { id: "call_2", name: "multiply", args: { a: 3, b: 4 } },
+        ],
+        additional_kwargs: {
+          reasoning: {
+            type: "reasoning",
+            id: "rs_stale",
+            summary: [{ type: "summary_text", text: "stale" }],
+          },
+        },
+        response_metadata: {
+          model_provider: "openai",
+          output: [
+            {
+              type: "reasoning",
+              id: "rs_first",
+              summary: [{ type: "summary_text", text: "First" }],
+              encrypted_content: "enc_1",
+            },
+            {
+              type: "function_call",
+              call_id: "call_1",
+              name: "add",
+              arguments: '{"a":1,"b":2}',
+            },
+            {
+              type: "reasoning",
+              id: "rs_second",
+              summary: [{ type: "summary_text", text: "Second" }],
+              encrypted_content: "enc_2",
+            },
+            {
+              type: "function_call",
+              call_id: "call_2",
+              name: "multiply",
+              arguments: '{"a":3,"b":4}',
+            },
+          ],
+        },
+      });
+
+      const relevant = message.contentBlocks.filter(
+        (b) => b.type === "reasoning" || b.type === "tool_call"
+      );
+      expect(relevant).toEqual([
+        {
+          type: "reasoning",
+          reasoning: "First",
+          id: "rs_first",
+          encrypted_content: "enc_1",
+        },
+        { type: "tool_call", id: "call_1", name: "add", args: { a: 1, b: 2 } },
+        {
+          type: "reasoning",
+          reasoning: "Second",
+          id: "rs_second",
+          encrypted_content: "enc_2",
+        },
+        {
+          type: "tool_call",
+          id: "call_2",
+          name: "multiply",
+          args: { a: 3, b: 4 },
+        },
+      ]);
+    });
+
+    it("should fall back to additional_kwargs.reasoning when response_metadata.output is absent", () => {
+      const message = new AIMessage({
+        content: [{ type: "text", text: "Done." }],
+        additional_kwargs: {
+          reasoning: {
+            type: "reasoning",
+            id: "rs_only",
+            summary: [{ type: "summary_text", text: "Thinking..." }],
+          },
+        },
+        response_metadata: { model_provider: "openai" },
+      });
+
+      const reasoningBlocks = message.contentBlocks.filter(
+        (b) => b.type === "reasoning"
+      );
+      expect(reasoningBlocks).toEqual([
+        {
+          type: "reasoning",
+          reasoning: "Thinking...",
+          id: "rs_only",
+        },
+      ]);
+    });
+
+    it("should position custom_tool_call and computer_call correctly relative to reasoning", () => {
+      const message = new AIMessage({
+        content: [],
+        tool_calls: [
+          {
+            id: "call_1",
+            name: "computer_use",
+            args: { action: { type: "click" } },
+          },
+          { id: "call_2", name: "my_tool", args: { input: "do it" } },
+        ],
+        response_metadata: {
+          model_provider: "openai",
+          output: [
+            {
+              type: "reasoning",
+              id: "rs_first",
+              summary: [{ type: "summary_text", text: "First" }],
+              encrypted_content: "enc_1",
+            },
+            {
+              type: "computer_call",
+              id: "cc_1",
+              call_id: "call_1",
+              action: { type: "click" },
+            },
+            {
+              type: "reasoning",
+              id: "rs_second",
+              summary: [{ type: "summary_text", text: "Second" }],
+              encrypted_content: "enc_2",
+            },
+            {
+              type: "custom_tool_call",
+              id: "ctc_1",
+              call_id: "call_2",
+              name: "my_tool",
+              input: "do it",
+            },
+          ],
+        },
+      });
+
+      const relevant = message.contentBlocks.filter(
+        (b) => b.type === "reasoning" || b.type === "tool_call"
+      );
+      expect(relevant.map((b) => ("id" in b ? b.id : undefined))).toEqual([
+        "rs_first",
+        "call_1",
+        "rs_second",
+        "call_2",
+      ]);
+    });
+
+    it("should position a single text block correctly when it appears before a tool call", () => {
+      const message = new AIMessage({
+        content: [{ type: "text", text: "Let me check that.", phase: "1" }],
+        tool_calls: [{ id: "call_1", name: "add", args: { a: 1, b: 2 } }],
+        response_metadata: {
+          model_provider: "openai",
+          output: [
+            {
+              type: "message",
+              id: "msg_1",
+              content: [{ type: "output_text", text: "Let me check that." }],
+              phase: "1",
+            },
+            {
+              type: "function_call",
+              call_id: "call_1",
+              name: "add",
+              arguments: '{"a":1,"b":2}',
+            },
+          ],
+        },
+      });
+
+      const relevant = message.contentBlocks.filter(
+        (b) => b.type === "text" || b.type === "tool_call"
+      );
+      expect(relevant.map((b) => b.type)).toEqual(["text", "tool_call"]);
+    });
+
+    it("should not collide positions for different item types that share an id", () => {
+      const message = new AIMessage({
+        content: [],
+        additional_kwargs: {
+          tool_outputs: [
+            { type: "web_search_call", id: "shared_id", status: "completed" },
+            {
+              type: "file_search_call",
+              id: "shared_id",
+              status: "completed",
+              queries: [],
+            },
+          ],
+        },
+        response_metadata: {
+          model_provider: "openai",
+          output: [
+            { type: "web_search_call", id: "shared_id", status: "completed" },
+            {
+              type: "file_search_call",
+              id: "shared_id",
+              status: "completed",
+              queries: [],
+            },
+          ],
+        },
+      });
+
+      const serverToolCalls = message.contentBlocks.filter(
+        (b) => b.type === "server_tool_call"
+      ) as Array<{ name?: string }>;
+      expect(serverToolCalls.map((b) => b.name)).toEqual([
+        "web_search",
+        "file_search",
+      ]);
     });
   });
 

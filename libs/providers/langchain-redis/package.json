@@ -1,6 +1,6 @@
 {
   "name": "@langchain/redis",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Sample integration for LangChain.js",
   "author": "LangChain",
   "license": "MIT",
@@ -22,23 +22,21 @@
     "test:int": "vitest run --mode int"
   },
   "dependencies": {
-    "uuid": "^10.0.0",
-    "redis": "^4.6.13"
+    "redis": "^6.3.1"
   },
   "peerDependencies": {
-    "@langchain/core": "^1.0.0"
+    "@langchain/core": "workspace:^"
   },
   "devDependencies": {
-    "@faker-js/faker": "^10.4.0",
+    "@faker-js/faker": "^10.6.0",
     "@langchain/core": "workspace:^",
     "@langchain/tsconfig": "workspace:*",
-    "@tsconfig/recommended": "^1.0.3",
-    "@types/uuid": "^9",
-    "@vitest/coverage-v8": "^3.2.4",
-    "dotenv": "^17.4.0",
-    "dpdm": "^3.14.0",
-    "typescript": "~5.8.3",
-    "vitest": "^4.1.2"
+    "@tsconfig/recommended": "^1.0.14",
+    "@vitest/coverage-v8": "^5.1.2",
+    "dotenv": "^18.0.9",
+    "dpdm": "^4.3.0",
+    "typescript": "~7.0.2",
+    "vitest": "^5.1.2"
   },
   "publishConfig": {
     "access": "public"

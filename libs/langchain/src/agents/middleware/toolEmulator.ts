@@ -2,7 +2,13 @@ import { HumanMessage, ToolMessage } from "@langchain/core/messages";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import type { ClientTool, ServerTool } from "@langchain/core/tools";
 import { initChatModel } from "../../chat_models/universal.js";
+import {
+  mergeConfigs,
+  pickRunnableConfigKeys,
+  type RunnableConfig,
+} from "@langchain/core/runnables";
 import { createMiddleware } from "../middleware.js";
+import { INTERNAL_CALL_TAG } from "./constants.js";
 
 /**
  * Options for configuring the Tool Emulator middleware.
@@ -18,7 +24,7 @@ export interface ToolEmulatorOptions {
 
   /**
    * Model to use for emulation.
-   * - Can be a model identifier string (e.g., "anthropic:claude-sonnet-4-5-20250929")
+   * - Can be a model identifier string (e.g., "anthropic:claude-sonnet-5-5")
    * - Can be a BaseChatModel instance
    * - Defaults to agent model
    */
@@ -34,7 +40,7 @@ export interface ToolEmulatorOptions {
  *
  * @param options - Configuration options for the middleware
  * @param options.tools - List of tool names or tool instances to emulate. If undefined, all tools are emulated.
- * @param options.model - Model to use for emulation. Defaults to "anthropic:claude-sonnet-4-5-20250929".
+ * @param options.model - Model to use for emulation. Defaults to the agent model.
  *
  * @example Emulate all tools (default behavior)
  * ```ts
@@ -61,7 +67,7 @@ export interface ToolEmulatorOptions {
  * ```ts
  * const middleware = toolEmulatorMiddleware({
  *   tools: ["get_weather"],
- *   model: "anthropic:claude-sonnet-4-5-20250929"
+ *   model: "anthropic:claude-sonnet-5-5"
  * });
  * ```
  *
@@ -114,7 +120,7 @@ export function toolEmulatorMiddleware(options: ToolEmulatorOptions = {}) {
           );
           return agentModel as BaseChatModel;
         }));
-      return emulatorModel;
+      return emulatorModel ?? (agentModel as BaseChatModel);
     }
     return agentModel as BaseChatModel;
   };
@@ -155,7 +161,16 @@ Return ONLY the tool's output, no explanation or preamble. Introduce variation i
 
       // Get emulated response from LLM
       const emulator = await getEmulatorModel();
-      const response = await emulator.invoke([new HumanMessage(prompt)]);
+      const baseConfig: RunnableConfig =
+        pickRunnableConfigKeys(request.runtime) ?? {};
+      const config = mergeConfigs(baseConfig, {
+        metadata: { lc_source: "toolEmulation" },
+        tags: [INTERNAL_CALL_TAG],
+      });
+      const response = await emulator.invoke(
+        [new HumanMessage(prompt)],
+        config
+      );
 
       // Extract content from response
       const content =

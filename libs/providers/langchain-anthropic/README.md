@@ -75,6 +75,91 @@ const response = await model.stream({
 });
 ```
 
+### Strict Tool Use
+
+Anthropic supports [strict tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use), which uses grammar-constrained sampling to guarantee that Claude's tool inputs match your schema (no missing required fields, no wrong types). Enable it on a per-call, per-binding, or per-tool basis.
+
+**Per-call** with `bindTools` (applies to every tool in the binding):
+
+```typescript
+import { ChatAnthropic } from "@langchain/anthropic";
+import { tool } from "langchain";
+import { z } from "zod";
+
+const getWeather = tool(async ({ location }) => `Weather in ${location}`, {
+  name: "get_weather",
+  description: "Get the current weather in a given location",
+  schema: z.object({ location: z.string() }),
+});
+
+const model = new ChatAnthropic({ model: "claude-opus-4-7" });
+
+const response = await model
+  .bindTools([getWeather], { strict: true })
+  .invoke("What's the weather in San Francisco?");
+```
+
+**Default for a tool-bound model** with `withConfig` (applies to every subsequent call on the bound model):
+
+```typescript
+const strictModelWithTools = model
+  .bindTools([getWeather])
+  .withConfig({ strict: true });
+
+const response = await strictModelWithTools.invoke(
+  "What's the weather in San Francisco?"
+);
+```
+
+**Per-tool** with `extras.strict` for mixed strict/non-strict tool sets:
+
+```typescript
+const lookupCustomer = tool(async ({ id }) => `...`, {
+  name: "lookup_customer",
+  description: "Look up a customer by id",
+  schema: z.object({ id: z.string() }),
+  // Strict on this critical tool only.
+  extras: { strict: true },
+});
+
+const searchDocs = tool(async ({ query }) => `...`, {
+  name: "search_docs",
+  description: "Free-form documentation search",
+  schema: z.object({ query: z.string() }),
+});
+
+const response = await model
+  .bindTools([lookupCustomer, searchDocs])
+  .invoke("Find customer 12345 and any onboarding docs");
+```
+
+**With `withStructuredOutput`** to guarantee schema-conforming output:
+
+```typescript
+const Weather = z.object({
+  location: z.string(),
+  temperature_celsius: z.number(),
+});
+
+const structured = model.withStructuredOutput(Weather, {
+  method: "functionCalling",
+  strict: true,
+});
+
+const result = await structured.invoke("What's the weather in San Francisco?");
+```
+
+Precedence when multiple sources are set:
+
+1. Per-call `strict` (e.g. `bindTools(..., { strict })`, `withConfig({ strict })`, or `withStructuredOutput(..., { strict })`)
+2. Per-tool `strict` (e.g. `extras.strict`, `function.strict` on OpenAI-shaped tools, or `strict` on raw Anthropic-shaped tools)
+
+In other words, per-tool acts as a fallback default for tools that opt in; if the call already specifies `strict`, that value wins for every tool in the request.
+
+> **Note on `withStructuredOutput` methods:** Anthropic's `strict` is a property of a tool definition, so it only applies when `method: "functionCalling"` (the default), where the structured output is produced by a strict tool call.
+>
+> The other method, `"jsonSchema"`, uses Anthropic's [native structured outputs](https://docs.claude.com/en/docs/build-with-claude/structured-outputs) and does not accept `strict`. Passing `strict` together with `"jsonSchema"` or `"jsonMode"` throws, to avoid silently dropping the option. If you want strict-validated output, stick with the default `functionCalling` method.
+
 ## Tools
 
 This package provides LangChain-compatible wrappers for Anthropic's built-in tools. These tools can be bound to `ChatAnthropic` using `bindTools()` or any [`ReactAgent`](https://docs.langchain.com/oss/javascript/langchain/agents).
@@ -122,7 +207,7 @@ const memory = tools.memory_20250818({
 });
 
 const llm = new ChatAnthropic({
-  model: "claude-sonnet-4-5-20250929",
+  model: "claude-sonnet-5-5",
 });
 
 const llmWithMemory = llm.bindTools([memory]);
@@ -142,7 +227,7 @@ The web search tool (`webSearch_20250305`) gives Claude direct access to real-ti
 import { ChatAnthropic, tools } from "@langchain/anthropic";
 
 const llm = new ChatAnthropic({
-  model: "claude-sonnet-4-5-20250929",
+  model: "claude-sonnet-5-5",
 });
 
 // Basic usage
@@ -188,7 +273,7 @@ The web fetch tool (`webFetch_20250910`) allows Claude to retrieve full content 
 import { ChatAnthropic, tools } from "@langchain/anthropic";
 
 const llm = new ChatAnthropic({
-  model: "claude-sonnet-4-5-20250929",
+  model: "claude-sonnet-5-5",
 });
 
 // Basic usage - fetch content from a URL
@@ -255,7 +340,7 @@ import { tool } from "langchain";
 import { z } from "zod";
 
 const llm = new ChatAnthropic({
-  model: "claude-sonnet-4-5-20250929",
+  model: "claude-sonnet-5-5",
 });
 
 // Create tools with defer_loading to make them discoverable via search
@@ -321,7 +406,7 @@ import fs from "node:fs";
 import { ChatAnthropic, tools } from "@langchain/anthropic";
 
 const llm = new ChatAnthropic({
-  model: "claude-sonnet-4-5-20250929",
+  model: "claude-sonnet-5-5",
 });
 
 const textEditor = tools.textEditor_20250728({
@@ -372,8 +457,10 @@ The computer use tools enable Claude to interact with desktop environments throu
 
 There are two variants:
 
-- **`computer_20251124`** - For Claude Opus 4.5 (includes zoom capability)
+- **`computer_20251124`** - For Claude Opus 4.6, Claude Sonnet 4.6, Claude Opus 4.7, and other models that accept it (includes zoom capability)
 - **`computer_20250124`** - For Claude 4 and Claude 3.7 models
+
+Claude Opus 5.5 and Claude Sonnet 5.5 don't accept either version on the Claude API; they require the `computer_toolset_20260801` toolset instead.
 
 Available actions:
 
@@ -388,7 +475,7 @@ Available actions:
 - `mouse_move` - Move the cursor
 - `hold_key` - Hold a key while performing other actions
 - `wait` - Wait for a specified duration
-- `zoom` - View specific screen regions at full resolution (Claude Opus 4.5 only)
+- `zoom` - View specific screen regions at full resolution (`computer_20251124` only)
 
 ```typescript
 import {
@@ -398,7 +485,7 @@ import {
 } from "@langchain/anthropic";
 
 const llm = new ChatAnthropic({
-  model: "claude-sonnet-4-5-20250929",
+  model: "claude-haiku-4-5",
 });
 
 const computer = tools.computer_20250124({
@@ -427,7 +514,7 @@ const response = await llmWithComputer.invoke(
 );
 ```
 
-For Claude Opus 4.5 with zoom support:
+For `computer_20251124` with zoom support (for example, with Claude Opus 4.6):
 
 ```typescript
 import { tools } from "@langchain/anthropic";
@@ -438,7 +525,7 @@ const computer = tools.computer_20251124({
   // Enable zoom for detailed screen region inspection
   enableZoom: true,
   execute: async (action) => {
-    // Handle actions including "zoom" for Claude Opus 4.5
+    // Handle actions including "zoom"
     // ...
   },
 });
@@ -459,7 +546,7 @@ When this tool is provided, Claude automatically gains access to:
 import { ChatAnthropic, tools } from "@langchain/anthropic";
 
 const llm = new ChatAnthropic({
-  model: "claude-sonnet-4-5-20250929",
+  model: "claude-sonnet-5-5",
 });
 
 // Basic usage - calculations and data analysis
@@ -521,7 +608,7 @@ import { ChatAnthropic, tools } from "@langchain/anthropic";
 import { execSync } from "child_process";
 
 const llm = new ChatAnthropic({
-  model: "claude-sonnet-4-5-20250929",
+  model: "claude-sonnet-5-5",
 });
 
 const bash = tools.bash_20250124({
@@ -572,7 +659,7 @@ Key features:
 import { ChatAnthropic, tools } from "@langchain/anthropic";
 
 const llm = new ChatAnthropic({
-  model: "claude-sonnet-4-5-20250929",
+  model: "claude-sonnet-5-5",
 });
 
 // Basic usage - enable all tools from an MCP server

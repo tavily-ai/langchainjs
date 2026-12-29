@@ -9,6 +9,7 @@ import { ChatVertexTranslator } from "./google_vertexai.js";
 import { ChatGroqTranslator } from "./groq.js";
 import { ChatOllamaTranslator } from "./ollama.js";
 import { ChatOpenAITranslator } from "./openai.js";
+import { ChatOpenRouterTranslator } from "./openrouter.js";
 import { ChatXAITranslator } from "./xai.js";
 import { ChatGoogleTranslator } from "./google.js";
 
@@ -33,6 +34,7 @@ globalThis.lc_block_translators_registry ??= new Map([
   ["groq", ChatGroqTranslator],
   ["ollama", ChatOllamaTranslator],
   ["openai", ChatOpenAITranslator],
+  ["openrouter", ChatOpenRouterTranslator],
   ["xai", ChatXAITranslator],
 ]);
 
@@ -43,8 +45,19 @@ export function registerTranslator(
   globalThis.lc_block_translators_registry.set(modelProvider, translator);
 }
 
+/**
+ * Underscores in `modelProvider` also match hyphens, so messages labeled with the
+ * underscored provider names LangChain Python uses (e.g. `google_genai`) resolve to
+ * the same translator as `google-genai`.
+ */
 export function getTranslator(
   modelProvider: string
 ): StandardContentBlockTranslator | undefined {
-  return globalThis.lc_block_translators_registry.get(modelProvider);
+  const registry = globalThis.lc_block_translators_registry;
+  return (
+    registry.get(modelProvider) ??
+    (modelProvider.includes("_")
+      ? registry.get(modelProvider.replaceAll("_", "-"))
+      : undefined)
+  );
 }

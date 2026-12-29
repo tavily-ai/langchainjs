@@ -1,13 +1,26 @@
-import { test, expect } from "vitest";
+import { test, expect, expectTypeOf, vi } from "vitest";
 import { z } from "zod/v3";
 import { z as z4 } from "zod/v4";
 import { zodToJsonSchema } from "../../utils/zod-to-json-schema/index.js";
 import { FakeChatModel, FakeListChatModel } from "../../utils/testing/index.js";
 import { HumanMessage } from "../../messages/human.js";
 import { getBufferString } from "../../messages/utils.js";
-import { AIMessage } from "../../messages/ai.js";
+import { AIMessage, AIMessageChunk } from "../../messages/ai.js";
+import type { BaseMessage } from "../../messages/base.js";
 import { RunCollectorCallbackHandler } from "../../tracers/run_collector.js";
+import { BaseCallbackHandler } from "../../callbacks/base.js";
+import { ChatGenerationChunk } from "../../outputs.js";
+import type { LLMResult, ChatResult } from "../../outputs.js";
+import { BaseChatModel } from "../chat_models.js";
+import type { CallbackManagerForLLMRun } from "../../callbacks/manager.js";
 import { StandardJSONSchemaV1, StandardSchemaV1 } from "@standard-schema/spec";
+import { LangChainTracer } from "../../tracers/tracer_langchain.js";
+import { awaitAllCallbacks } from "../../callbacks/promises.js";
+import type { ChatModelStream } from "../stream.js";
+import type { IterableReadableStream } from "../../utils/stream.js";
+import type { StreamEvent } from "../../tracers/event_stream.js";
+import type { LangSmithTracingClientInterface } from "langsmith";
+import { ModelAbortError } from "../../errors/index.js";
 
 test("Test ChatModel accepts array shorthand for messages", async () => {
   const model = new FakeChatModel({});
@@ -26,6 +39,39 @@ test("Test ChatModel accepts object shorthand for messages", async () => {
     },
   ]);
   expect(response.content).toEqual("Hello there!");
+});
+
+test("ChatModel streamEvents preserves chat and runnable overloads", () => {
+  const model = new FakeChatModel({});
+  const version: "v1" | "v2" = Math.random() > 0.5 ? "v1" : "v2";
+
+  expectTypeOf(
+    model.streamEvents("Hello there!")
+  ).toEqualTypeOf<ChatModelStream>();
+  expectTypeOf(
+    model.streamEvents("Hello there!", {})
+  ).toEqualTypeOf<ChatModelStream>();
+  expectTypeOf(
+    model.streamEvents("Hello there!", { version: "v1" })
+  ).toMatchTypeOf<IterableReadableStream<StreamEvent>>();
+  expectTypeOf(
+    model.streamEvents("Hello there!", { version: "v2" })
+  ).toMatchTypeOf<IterableReadableStream<StreamEvent>>();
+  expectTypeOf(
+    model.streamEvents("Hello there!", {
+      version: "v2",
+      encoding: "text/event-stream",
+    })
+  ).toMatchTypeOf<IterableReadableStream<Uint8Array>>();
+  expectTypeOf(model.streamEvents("Hello there!", { version })).toMatchTypeOf<
+    IterableReadableStream<StreamEvent>
+  >();
+  expectTypeOf(
+    model.streamEvents("Hello there!", {
+      version,
+      encoding: "text/event-stream",
+    })
+  ).toMatchTypeOf<IterableReadableStream<Uint8Array>>();
 });
 
 test("Test ChatModel accepts object with role for messages", async () => {
@@ -446,4 +492,524 @@ test("Test ChatModel withStructuredOutput with Standard Schema", async () => {
     test: true,
     nested: { somethingelse: "somevalue" },
   });
+});
+
+test("Test ChatModel passes invocationParams to tracer inheritable metadata", async () => {
+  // Create a custom chat model that returns specific invocation params
+  class ChatModelWithInvocationParams extends FakeChatModel {
+    invocationParams() {
+      return {
+        temperature: 0.7,
+        max_tokens: 100,
+        model: "test-model",
+      };
+    }
+  }
+
+  const createRunMock = vi.fn().mockResolvedValue(undefined);
+  const updateRunMock = vi.fn().mockResolvedValue(undefined);
+  const mockClient = {
+    createRun: createRunMock,
+    updateRun: updateRunMock,
+  } as LangSmithTracingClientInterface;
+  const tracer = new LangChainTracer({ client: mockClient });
+
+  const model = new ChatModelWithInvocationParams({});
+  await model.invoke("Hello there!", { callbacks: [tracer] });
+  await awaitAllCallbacks();
+
+  expect(createRunMock).toHaveBeenCalled();
+  const postedRun = createRunMock.mock.calls[0]?.[0];
+  // Verify invocation params are passed to tracer metadata
+  expect(postedRun.extra?.metadata?.temperature).toBe(0.7);
+  expect(postedRun.extra?.metadata?.max_tokens).toBe(100);
+  expect(postedRun.extra?.metadata?.model).toBe("test-model");
+});
+
+test("Test ChatModel streaming does not include invocationParams in token events", async () => {
+  // Create a custom streaming chat model that returns specific invocation params
+  class StreamingChatModelWithInvocationParams extends FakeListChatModel {
+    invocationParams() {
+      return {
+        temperature: 0.8,
+        max_tokens: 50,
+        model: "streaming-test-model",
+      };
+    }
+  }
+
+  const createRunMock = vi.fn().mockResolvedValue(undefined);
+  const updateRunMock = vi.fn().mockResolvedValue(undefined);
+  const mockClient = {
+    createRun: createRunMock,
+    updateRun: updateRunMock,
+  } as LangSmithTracingClientInterface;
+  const tracer = new LangChainTracer({ client: mockClient });
+
+  const model = new StreamingChatModelWithInvocationParams({
+    responses: ["Hello world!"],
+  });
+
+  // Use streamEvents to capture all events
+  const eventStream = model.streamEvents("Hello there!", {
+    version: "v2",
+    callbacks: [tracer],
+  });
+  const events = [];
+  for await (const event of eventStream) {
+    events.push(event);
+  }
+  await awaitAllCallbacks();
+
+  // Verify invocation params are passed to tracer metadata at run start
+  // This is the key assertion - tracerInheritableMetadata goes to the tracer
+  expect(createRunMock).toHaveBeenCalled();
+  const postedRun = createRunMock.mock.calls[0]?.[0];
+  expect(postedRun.extra?.metadata?.temperature).toBe(0.8);
+  expect(postedRun.extra?.metadata?.max_tokens).toBe(50);
+  expect(postedRun.extra?.metadata?.model).toBe("streaming-test-model");
+
+  // Verify that streamEvents metadata does NOT contain invocation params
+  // This is because tracerInheritableMetadata is only passed to tracers,
+  // not to the EventStreamCallbackHandler which generates streamEvents
+  const startEvent = events.find((e) => e.event === "on_chat_model_start");
+  expect(startEvent).toBeDefined();
+  expect(startEvent?.metadata?.temperature).toBeUndefined();
+  expect(startEvent?.metadata?.max_tokens).toBeUndefined();
+  expect(startEvent?.metadata?.model).toBeUndefined();
+
+  // Verify that stream events also don't have invocation params in metadata
+  const streamEventsList = events.filter(
+    (e) => e.event === "on_chat_model_stream"
+  );
+  expect(streamEventsList.length).toBeGreaterThan(0);
+  for (const streamEvent of streamEventsList) {
+    // Metadata should NOT contain invocation params (not passed to EventStreamCallbackHandler)
+    expect(streamEvent.metadata?.temperature).toBeUndefined();
+    expect(streamEvent.metadata?.max_tokens).toBeUndefined();
+    expect(streamEvent.metadata?.model).toBeUndefined();
+    // And the chunk data itself should also NOT contain invocation params
+    const chunkStr = JSON.stringify(streamEvent.data?.chunk ?? {});
+    expect(chunkStr).not.toContain('"temperature":0.8');
+    expect(chunkStr).not.toContain('"max_tokens":50');
+    expect(chunkStr).not.toContain('"model":"streaming-test-model"');
+  }
+});
+
+test("Test ChatModel applies v1 outputVersion after implicit streaming aggregation", async () => {
+  class PreferStreamingCallbackHandler extends BaseCallbackHandler {
+    name = "prefer-streaming";
+
+    lc_prefer_streaming = true;
+
+    handleLLMNewToken() {}
+  }
+
+  const model = new FakeListChatModel({
+    responses: ["Hello world!"],
+  });
+
+  const response = await model.invoke("Hello there!", {
+    outputVersion: "v1",
+    callbacks: [new PreferStreamingCallbackHandler()],
+  });
+
+  expect(response.response_metadata.output_version).toBe("v1");
+  expect(response.content).toEqual([
+    {
+      type: "text",
+      text: "Hello world!",
+    },
+  ]);
+});
+
+class DeltaUsageChatModel extends BaseChatModel {
+  _llmType() {
+    return "delta-usage-fake";
+  }
+
+  async _generate(
+    _messages: BaseMessage[],
+    _options: this["ParsedCallOptions"],
+    _runManager?: CallbackManagerForLLMRun
+  ): Promise<ChatResult> {
+    throw new Error("DeltaUsageChatModel only supports streaming");
+  }
+
+  async *_streamResponseChunks(): AsyncGenerator<ChatGenerationChunk> {
+    const deltas = [
+      {
+        content: "Hello",
+        usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+      },
+      {
+        content: " world",
+        usage: { input_tokens: 0, output_tokens: 4, total_tokens: 4 },
+      },
+      {
+        content: "!",
+        usage: { input_tokens: 0, output_tokens: 7, total_tokens: 7 },
+      },
+    ];
+    for (const d of deltas) {
+      yield new ChatGenerationChunk({
+        text: d.content,
+        message: new AIMessageChunk({
+          content: d.content,
+          usage_metadata: d.usage,
+        }),
+      });
+    }
+  }
+}
+
+test("Test ChatModel .stream() builds llmOutput.tokenUsage from accumulated usage, not the last chunk's delta", async () => {
+  const model = new DeltaUsageChatModel({});
+  let callbackResult: LLMResult | undefined;
+
+  const stream = await model.stream("hi", {
+    callbacks: [
+      {
+        handleLLMEnd: async (output: LLMResult) => {
+          callbackResult = output;
+        },
+      },
+    ],
+  });
+
+  let full: AIMessageChunk | undefined;
+  for await (const chunk of stream) {
+    full = full ? full.concat(chunk) : chunk;
+  }
+
+  expect(full?.usage_metadata).toMatchObject({
+    input_tokens: 10,
+    output_tokens: 12,
+    total_tokens: 22,
+  });
+  expect(callbackResult?.llmOutput?.tokenUsage).toEqual({
+    promptTokens: 10,
+    completionTokens: 12,
+    totalTokens: 22,
+  });
+});
+
+test("Test ChatModel .invoke() with a streaming-preferring callback builds llmOutput.tokenUsage from accumulated usage", async () => {
+  class PreferStreamingCallbackHandler extends BaseCallbackHandler {
+    name = "prefer-streaming";
+
+    lc_prefer_streaming = true;
+
+    handleLLMNewToken() {}
+  }
+
+  const model = new DeltaUsageChatModel({});
+  let callbackResult: LLMResult | undefined;
+
+  await model.invoke("hi", {
+    callbacks: [
+      new PreferStreamingCallbackHandler(),
+      {
+        handleLLMEnd: async (output: LLMResult) => {
+          callbackResult = output;
+        },
+      },
+    ],
+  });
+
+  expect(callbackResult?.llmOutput?.tokenUsage).toEqual({
+    promptTokens: 10,
+    completionTokens: 12,
+    totalTokens: 22,
+  });
+});
+
+/** Replays prepared chunks, as a provider streams them. */
+class ReplayChatModel extends BaseChatModel {
+  constructor(
+    private readonly chunks: ChatGenerationChunk[],
+    private readonly afterChunk?: (index: number) => void
+  ) {
+    super({});
+  }
+
+  _llmType() {
+    return "replay-fake";
+  }
+
+  async _generate(): Promise<ChatResult> {
+    throw new Error("ReplayChatModel only supports streaming");
+  }
+
+  async *_streamResponseChunks(): AsyncGenerator<ChatGenerationChunk> {
+    for (const [index, chunk] of this.chunks.entries()) {
+      yield chunk;
+      this.afterChunk?.(index);
+    }
+  }
+}
+
+class PreferStreamingHandler extends BaseCallbackHandler {
+  name = "prefer-streaming";
+
+  lc_prefer_streaming = true;
+
+  handleLLMNewToken() {}
+}
+
+/**
+ * Text, then three parallel tool calls shaped as the OpenAI Responses API
+ * streams them (the call, then its arguments in two deltas), then usage.
+ */
+function parallelToolCallChunks(): ChatGenerationChunk[] {
+  const chunks = [
+    new ChatGenerationChunk({
+      text: "Checking",
+      message: new AIMessageChunk({
+        id: "msg_1",
+        content: [{ type: "text", text: "Checking", index: 0 }],
+        response_metadata: { model_provider: "openai" },
+      }),
+    }),
+  ];
+  for (let index = 1; index <= 3; index++) {
+    const callId = `call_${index}`;
+    chunks.push(
+      new ChatGenerationChunk({
+        text: "",
+        message: new AIMessageChunk({
+          content: [],
+          tool_call_chunks: [
+            {
+              type: "tool_call_chunk",
+              name: "lookup",
+              args: "",
+              id: callId,
+              index,
+            },
+          ],
+          additional_kwargs: {
+            __openai_function_call_ids__: { [callId]: `fc_${index}` },
+          },
+          response_metadata: { model_provider: "openai" },
+        }),
+      }),
+      new ChatGenerationChunk({
+        text: "",
+        message: new AIMessageChunk({
+          content: [],
+          tool_call_chunks: [
+            { type: "tool_call_chunk", args: '{"ticket":', index },
+          ],
+        }),
+      }),
+      new ChatGenerationChunk({
+        text: "",
+        message: new AIMessageChunk({
+          content: [],
+          tool_call_chunks: [
+            { type: "tool_call_chunk", args: `${index}}`, index },
+          ],
+        }),
+      })
+    );
+  }
+  chunks.push(
+    new ChatGenerationChunk({
+      text: " done",
+      generationInfo: { finished: true },
+      message: new AIMessageChunk({
+        content: [{ type: "text", text: " done", index: 0 }],
+        usage_metadata: { input_tokens: 5, output_tokens: 9, total_tokens: 14 },
+      }),
+    })
+  );
+  return chunks;
+}
+
+/** String content, with whole tool calls on later chunks. */
+function textAndToolCallChunks(): ChatGenerationChunk[] {
+  return [
+    new ChatGenerationChunk({
+      text: "Hel",
+      message: new AIMessageChunk({ id: "msg_2", content: "Hel" }),
+    }),
+    new ChatGenerationChunk({
+      text: "lo",
+      message: new AIMessageChunk({
+        content: "lo",
+        tool_calls: [{ id: "a", name: "x", args: { q: 1 }, type: "tool_call" }],
+      }),
+    }),
+    new ChatGenerationChunk({
+      text: "!",
+      message: new AIMessageChunk({
+        content: "!",
+        tool_calls: [{ id: "b", name: "y", args: { q: 2 }, type: "tool_call" }],
+      }),
+    }),
+  ];
+}
+
+function foldWithConcat(chunks: ChatGenerationChunk[]): ChatGenerationChunk {
+  return chunks.reduce((aggregate, chunk) => aggregate.concat(chunk));
+}
+
+function aggregatedFields(message: BaseMessage) {
+  const ai = message as AIMessageChunk;
+  return {
+    content: ai.content,
+    additional_kwargs: ai.additional_kwargs,
+    response_metadata: ai.response_metadata,
+    id: ai.id,
+    tool_call_chunks: ai.tool_call_chunks,
+    tool_calls: ai.tool_calls,
+    invalid_tool_calls: ai.invalid_tool_calls,
+    usage_metadata: ai.usage_metadata,
+  };
+}
+
+const streamedFixtures = [
+  ["parallel tool call chunks", parallelToolCallChunks],
+  ["string content and whole tool calls", textAndToolCallChunks],
+] as const;
+
+test.each(streamedFixtures)(
+  "Test ChatModel .invoke() on a stream of %s aggregates it as concat does",
+  async (_name, fixture) => {
+    const chunks = fixture();
+    const message = await new ReplayChatModel(chunks).invoke("hi", {
+      callbacks: [new PreferStreamingHandler()],
+    });
+
+    expect(aggregatedFields(message)).toEqual(
+      aggregatedFields(foldWithConcat(chunks).message)
+    );
+  }
+);
+
+test.each(streamedFixtures)(
+  "Test ChatModel .stream() on a stream of %s reports the aggregate concat builds",
+  async (_name, fixture) => {
+    const chunks = fixture();
+    let output: LLMResult | undefined;
+    const stream = await new ReplayChatModel(chunks).stream("hi", {
+      callbacks: [
+        {
+          handleLLMEnd: async (result) => {
+            output = result;
+          },
+        },
+      ],
+    });
+    for await (const _chunk of stream) {
+      // Drain the stream.
+    }
+
+    const generation = output?.generations[0][0] as ChatGenerationChunk;
+    expect(generation.text).toBe(foldWithConcat(chunks).text);
+    expect(aggregatedFields(generation.message)).toEqual(
+      aggregatedFields(foldWithConcat(chunks).message)
+    );
+  }
+);
+
+test("Test ChatModel .invoke() parses parallel tool calls streamed in chunks", async () => {
+  const message = await new ReplayChatModel(parallelToolCallChunks()).invoke(
+    "hi",
+    { callbacks: [new PreferStreamingHandler()] }
+  );
+
+  expect(message.tool_calls).toEqual([
+    { type: "tool_call", id: "call_1", name: "lookup", args: { ticket: 1 } },
+    { type: "tool_call", id: "call_2", name: "lookup", args: { ticket: 2 } },
+    { type: "tool_call", id: "call_3", name: "lookup", args: { ticket: 3 } },
+  ]);
+  expect(message.additional_kwargs.__openai_function_call_ids__).toEqual({
+    call_1: "fc_1",
+    call_2: "fc_2",
+    call_3: "fc_3",
+  });
+  expect(message.content).toEqual([
+    { type: "text", text: "Checking done", index: 0 },
+  ]);
+});
+
+test("Test ChatModel .invoke() leaves the streamed chunks as they were", async () => {
+  const chunks = parallelToolCallChunks();
+  const before = chunks.map((chunk) =>
+    structuredClone({
+      content: chunk.message.content,
+      additional_kwargs: chunk.message.additional_kwargs,
+      tool_call_chunks: (chunk.message as AIMessageChunk).tool_call_chunks,
+    })
+  );
+
+  await new ReplayChatModel(chunks).invoke("hi", {
+    callbacks: [new PreferStreamingHandler()],
+  });
+
+  expect(
+    chunks.map((chunk) => ({
+      content: chunk.message.content,
+      additional_kwargs: chunk.message.additional_kwargs,
+      tool_call_chunks: (chunk.message as AIMessageChunk).tool_call_chunks,
+    }))
+  ).toEqual(before);
+});
+
+test("Test ChatModel .invoke() aborted mid-stream reports the chunks so far as partial output", async () => {
+  const chunks = parallelToolCallChunks();
+  const controller = new AbortController();
+  const model = new ReplayChatModel(chunks, (index) => {
+    if (index === 4) controller.abort();
+  });
+
+  const error = await model
+    .invoke("hi", {
+      signal: controller.signal,
+      callbacks: [new PreferStreamingHandler()],
+    })
+    .catch((err: unknown) => err);
+
+  expect(error).toBeInstanceOf(ModelAbortError);
+  expect(aggregatedFields((error as ModelAbortError).partialOutput!)).toEqual(
+    aggregatedFields(foldWithConcat(chunks.slice(0, 5)).message)
+  );
+});
+
+test("Test ChatModel .stream() reports a failed chunk merge to handleLLMError", async () => {
+  const chunks = [
+    new ChatGenerationChunk({
+      text: "a",
+      message: new AIMessageChunk({
+        content: "a",
+        additional_kwargs: { extra: "text" },
+      }),
+    }),
+    new ChatGenerationChunk({
+      text: "b",
+      message: new AIMessageChunk({
+        content: "b",
+        additional_kwargs: { extra: 1 },
+      }),
+    }),
+  ];
+  const errors: unknown[] = [];
+  const stream = await new ReplayChatModel(chunks).stream("hi", {
+    callbacks: [
+      {
+        handleLLMError: async (err) => {
+          errors.push(err);
+        },
+      },
+    ],
+  });
+
+  await expect(async () => {
+    for await (const _chunk of stream) {
+      // Drain the stream.
+    }
+  }).rejects.toThrow("already exists in the message chunk");
+  expect(errors).toHaveLength(1);
 });

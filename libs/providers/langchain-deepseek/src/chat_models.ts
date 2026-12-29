@@ -455,6 +455,10 @@ export class ChatDeepSeek extends ChatOpenAICompletions<ChatDeepSeekCallOptions>
     this._addVersion("@langchain/deepseek", __PKG_VERSION__);
   }
 
+  protected override get streamEventProvider(): string {
+    return "deepseek";
+  }
+
   protected override _convertCompletionsDeltaToBaseMessageChunk(
     // oxlint-disable-next-line @typescript-eslint/no-explicit-any
     delta: Record<string, any>,
@@ -472,7 +476,6 @@ export class ChatDeepSeek extends ChatOpenAICompletions<ChatDeepSeekCallOptions>
       rawResponse,
       defaultRole
     );
-    messageChunk.additional_kwargs.reasoning_content = delta.reasoning_content;
     // Override model_provider for DeepSeek-specific block translation
     messageChunk.response_metadata = {
       ...messageChunk.response_metadata,
@@ -508,6 +511,15 @@ export class ChatDeepSeek extends ChatOpenAICompletions<ChatDeepSeekCallOptions>
         continue;
       }
 
+      // Assistant deltas arrive as AIMessageChunks, but a stream that never
+      // sends a role yields ChatMessageChunks. Only AI chunks carry tool calls.
+      const toolCallFields = AIMessageChunk.isInstance(chunk.message)
+        ? {
+            tool_calls: chunk.message.tool_calls,
+            tool_call_chunks: chunk.message.tool_call_chunks,
+          }
+        : {};
+
       // Append text to buffer to handle split tags
       tokensBuffer += text;
 
@@ -530,8 +542,7 @@ export class ChatDeepSeek extends ChatOpenAICompletions<ChatDeepSeekCallOptions>
               content: beforeThink,
               additional_kwargs: chunk.message.additional_kwargs,
               response_metadata: chunk.message.response_metadata,
-              tool_calls: chunk.message.tool_calls,
-              tool_call_chunks: chunk.message.tool_call_chunks,
+              ...toolCallFields,
               id: chunk.message.id,
             }),
             text: beforeThink,
@@ -559,8 +570,7 @@ export class ChatDeepSeek extends ChatOpenAICompletions<ChatDeepSeekCallOptions>
               reasoning_content: thoughtContent,
             },
             response_metadata: chunk.message.response_metadata,
-            tool_calls: chunk.message.tool_calls,
-            tool_call_chunks: chunk.message.tool_call_chunks,
+            ...toolCallFields,
             id: chunk.message.id,
           }),
           text: "",
@@ -578,8 +588,7 @@ export class ChatDeepSeek extends ChatOpenAICompletions<ChatDeepSeekCallOptions>
               content: tokensBuffer,
               additional_kwargs: chunk.message.additional_kwargs,
               response_metadata: chunk.message.response_metadata,
-              tool_calls: chunk.message.tool_calls,
-              tool_call_chunks: chunk.message.tool_call_chunks,
+              ...toolCallFields,
               id: chunk.message.id,
             }),
             text: tokensBuffer,
@@ -613,8 +622,7 @@ export class ChatDeepSeek extends ChatOpenAICompletions<ChatDeepSeekCallOptions>
                   reasoning_content: safeToYield,
                 },
                 response_metadata: chunk.message.response_metadata,
-                tool_calls: chunk.message.tool_calls,
-                tool_call_chunks: chunk.message.tool_call_chunks,
+                ...toolCallFields,
                 id: chunk.message.id,
               }),
               text: "",
@@ -634,8 +642,7 @@ export class ChatDeepSeek extends ChatOpenAICompletions<ChatDeepSeekCallOptions>
                   reasoning_content: tokensBuffer,
                 },
                 response_metadata: chunk.message.response_metadata,
-                tool_calls: chunk.message.tool_calls,
-                tool_call_chunks: chunk.message.tool_call_chunks,
+                ...toolCallFields,
                 id: chunk.message.id,
               }),
               text: "",
@@ -666,8 +673,7 @@ export class ChatDeepSeek extends ChatOpenAICompletions<ChatDeepSeekCallOptions>
                 content: safeToYield,
                 additional_kwargs: chunk.message.additional_kwargs,
                 response_metadata: chunk.message.response_metadata,
-                tool_calls: chunk.message.tool_calls,
-                tool_call_chunks: chunk.message.tool_call_chunks,
+                ...toolCallFields,
                 id: chunk.message.id,
               }),
               text: safeToYield,
@@ -684,8 +690,7 @@ export class ChatDeepSeek extends ChatOpenAICompletions<ChatDeepSeekCallOptions>
                 content: tokensBuffer,
                 additional_kwargs: chunk.message.additional_kwargs,
                 response_metadata: chunk.message.response_metadata,
-                tool_calls: chunk.message.tool_calls,
-                tool_call_chunks: chunk.message.tool_call_chunks,
+                ...toolCallFields,
                 id: chunk.message.id,
               }),
               text: tokensBuffer,
@@ -730,9 +735,6 @@ export class ChatDeepSeek extends ChatOpenAICompletions<ChatDeepSeekCallOptions>
       message,
       rawResponse
     );
-    langChainMessage.additional_kwargs.reasoning_content =
-      // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-      (message as any).reasoning_content;
     // Override model_provider for DeepSeek-specific block translation
     langChainMessage.response_metadata = {
       ...langChainMessage.response_metadata,

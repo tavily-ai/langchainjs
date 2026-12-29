@@ -1,4 +1,4 @@
-import { v4 as uuidv4, validate as isUuid } from "uuid";
+import { v4 as uuidv4, validate as isUuid } from "../utils/uuid/index.js";
 import type {
   RunnableInterface,
   RunnableIOSchema,
@@ -72,6 +72,7 @@ export class Graph {
       nodes: Object.values(this.nodes).map((node) => ({
         id: stableNodeIds[node.id],
         ...nodeDataJson(node),
+        ...(node.metadata != null ? { metadata: node.metadata } : {}),
       })),
       edges: this.edges.map((edge) => {
         const item: Record<string, unknown> = {

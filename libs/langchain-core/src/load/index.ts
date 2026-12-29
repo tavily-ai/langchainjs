@@ -17,6 +17,21 @@
  *
  * When deserializing, the class path is validated against supported namespaces.
  *
+ * ## Threat model
+ *
+ * A serialized LangChain payload crosses a trust boundary because the manifest
+ * may contain serialized objects and configuration that affect runtime behavior.
+ * For example, a payload can configure a chat model with a custom `base_url`,
+ * custom headers, a different model name, or other constructor arguments. These
+ * are supported features, but they also mean the payload contents should be
+ * treated as executable configuration rather than plain text.
+ *
+ * Concretely, deserialization instantiates classes, so any constructor on an
+ * allowed class will run during `load()`. A crafted payload that is allowed to
+ * reach an unintended class — or an intended class with attacker-controlled
+ * kwargs — could cause network calls, file operations, or environment-variable
+ * access while the object is being built.
+ *
  * ## Security model
  *
  * The `secretsFromEnv` parameter controls whether secrets can be loaded from environment
@@ -181,6 +196,14 @@ function combineAliasesAndInvert(constructor: typeof Serializable) {
     },
     {} as Record<string, string>
   );
+}
+
+// Same key the build's import-map plugin gives an entrypoint, without the
+// package segment: "langchain/hub/index" -> "hub".
+function toImportMapKey(entrypoint: string): string {
+  const parts = entrypoint.split("/").slice(1);
+  if (parts.length > 1 && parts[parts.length - 1] === "index") parts.pop();
+  return parts.join("__");
 }
 
 interface ReviverContext {
@@ -357,6 +380,21 @@ async function reviver(this: ReviverContext, value: unknown): Promise<unknown> {
         }
       } while (namespace.length > 0);
 
+      // Optional entrypoints can also sit in the import map, and the lookup above
+      // matches `__`-joined ids and prefixes, so gate them on the resolved key.
+      if (
+        finalImportMap === importMaps.langchain &&
+        defaultOptionalImportEntrypoints
+          .concat(optionalImportEntrypoints)
+          .some((entrypoint) => toImportMapKey(entrypoint) === importMapKey)
+      ) {
+        throw new Error(
+          `Missing key "${serialized.id
+            .slice(0, -1)
+            .join("/")}" for ${pathStr} in load(optionalImportsMap={})`
+        );
+      }
+
       // If no matching namespace is found, throw an error.
       if (importMapKey in finalImportMap) {
         module = finalImportMap[importMapKey as keyof typeof finalImportMap];
@@ -425,6 +463,10 @@ async function reviver(this: ReviverContext, value: unknown): Promise<unknown> {
  * originates from an untrusted source, an attacker can craft a payload that
  * instantiates arbitrary allowed classes with attacker-controlled arguments,
  * potentially causing secret exfiltration, SSRF, or other side effects.
+ *
+ * A serialized payload should be treated as executable configuration — it can
+ * configure models with custom endpoints, headers, or other constructor kwargs
+ * that execute during instantiation.
  *
  * Only call `load()` on data you have produced yourself or received from a
  * fully trusted origin (e.g., your own database). **Never deserialize

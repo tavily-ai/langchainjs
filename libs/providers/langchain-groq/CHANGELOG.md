@@ -1,5 +1,57 @@
 # @langchain/groq
 
+## 1.3.4
+
+### Patch Changes
+
+- [#12514](https://github.com/langchain-ai/langchainjs/pull/12514) [`7b474e8`](https://github.com/langchain-ai/langchainjs/commit/7b474e873a6dc2890e0fef12166eb77c778ffcd9) Thanks [@byhow](https://github.com/byhow)! - Accept `reasoningFormat` in the `ChatGroq` constructor and send it as `reasoning_format`; the field existed but the constructor never set it. A model constructed without it sends the same request as before.
+
+- [#11817](https://github.com/langchain-ai/langchainjs/pull/11817) [`dd885fb`](https://github.com/langchain-ai/langchainjs/commit/dd885fb9e6aa626756369e670f0e41bc83db6639) Thanks [@byhow](https://github.com/byhow)! - Re-enable Groq SDK 1.x type-checking. `OpenAICompletionsDelta.reasoning` and `OpenAICompletionsStreamChunk.x_groq.usage` are now typed as nullable, like the chunk's other nullable fields, so Groq's stream chunks pass to the converter unchanged; the converter already treated `null` as missing, so runtime behavior does not change. `mapChunk` callbacks that read `delta.reasoning` or `x_groq.usage` may now need a null check.
+
+## 1.3.3
+
+### Patch Changes
+
+- [#12478](https://github.com/langchain-ai/langchainjs/pull/12478) [`df661c4`](https://github.com/langchain-ai/langchainjs/commit/df661c4091a4e1d5ab94c47ba739ff7803ceac29) Thanks [@thushanth-bengre-langchain](https://github.com/thushanth-bengre-langchain)! - chore(groq): refresh model profiles from models.dev
+
+  Removes profiles for retired models that models.dev no longer lists: `deepseek-r1-distill-llama-70b`, `gemma2-9b-it`, `llama-guard-3-8b`, `llama3-70b-8192`, `llama3-8b-8192`, `meta-llama/llama-4-maverick-17b-128e-instruct`, `meta-llama/llama-4-scout-17b-16e-instruct`, `meta-llama/llama-guard-4-12b`, `mistral-saba-24b`, `moonshotai/kimi-k2-instruct`, `moonshotai/kimi-k2-instruct-0905`, `qwen-qwq-32b`, `qwen/qwen3-32b`. Their `profile` is now empty, so features that need profile data, such as fractional limits in `summarizationMiddleware`, no longer work with them.
+
+## 1.3.2
+
+### Patch Changes
+
+- [#12252](https://github.com/langchain-ai/langchainjs/pull/12252) [`bbf8a1a`](https://github.com/langchain-ai/langchainjs/commit/bbf8a1af2c668223fd7ac570f0f5b3a4318e3095) Thanks [@thushanth-bengre-langchain](https://github.com/thushanth-bengre-langchain)! - Set `normalized_finish_reason` in `response_metadata` on `invoke` and streamed results; unmapped values normalize to `other`.
+
+## 1.3.1
+
+### Patch Changes
+
+- [#11072](https://github.com/langchain-ai/langchainjs/pull/11072) [`d2e6afc`](https://github.com/langchain-ai/langchainjs/commit/d2e6afcf17b269aa11a2f18444c208bc8a4b2520) Thanks [@atimothee](https://github.com/atimothee)! - fix(groq): require `@langchain/core` >= 1.1.30 in peer dependency
+
+  The package imports `@langchain/core/utils/standard_schema` and
+  `@langchain/core/language_models/structured_output`, both of which were
+  introduced in `@langchain/core@1.1.30`. The previous `^1.0.0` peer
+  dependency range allowed installing incompatible older versions and
+  caused module-resolution failures at build/runtime.
+
+## 1.3.0
+
+### Minor Changes
+
+- [#10924](https://github.com/langchain-ai/langchainjs/pull/10924) [`2e28115`](https://github.com/langchain-ai/langchainjs/commit/2e2811509d75af94f57cedcc3842f178f4c020d1) Thanks [@christian-bromann](https://github.com/christian-bromann)! - feat(groq): add native OpenAI-compatible streamEvents events
+
+### Patch Changes
+
+- [#11069](https://github.com/langchain-ai/langchainjs/pull/11069) [`7d61f5f`](https://github.com/langchain-ai/langchainjs/commit/7d61f5f19861643bd39eda333628e59783c75fa9) Thanks [@brandonhawi](https://github.com/brandonhawi)! - Tighten the `@langchain/core` peer dependency to `^1.1.30`, the version that introduced the `utils/standard_schema` and `language_models/structured_output` export subpaths imported by `ChatGroq`. The previous `^1.0.0` range allowed core versions below 1.1.30 that lack these exports, causing module-not-found build failures.
+
+## 1.2.1
+
+### Patch Changes
+
+- [#10872](https://github.com/langchain-ai/langchainjs/pull/10872) [`a640079`](https://github.com/langchain-ai/langchainjs/commit/a64007997a4940f51bba3c1c83dae89d1ccfb692) Thanks [@hntrl](https://github.com/hntrl)! - chore(deps): remove redundant @types/uuid declarations
+
+  Remove `@types/uuid` from package manifests that rely on `@langchain/core/utils/uuid` or do not require uuid type stubs directly, and refresh the lockfile entries accordingly.
+
 ## 1.2.0
 
 ### Minor Changes

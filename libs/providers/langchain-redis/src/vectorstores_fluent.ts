@@ -2,13 +2,13 @@ import { Document } from "@langchain/core/documents";
 import type { EmbeddingsInterface } from "@langchain/core/embeddings";
 import { VectorStore } from "@langchain/core/vectorstores";
 import type {
-  createClient,
-  createCluster,
+  RedisClientType,
+  RedisClusterType,
   RediSearchSchema,
-  SearchOptions,
+  FtSearchOptions,
 } from "redis";
-import { v4 as uuidv4 } from "uuid";
-import { SchemaFieldTypes, VectorAlgorithms } from "redis";
+import { v4 as uuidv4 } from "@langchain/core/utils/uuid";
+import { SCHEMA_FIELD_TYPE, SCHEMA_VECTOR_FIELD_ALGORITHM } from "redis";
 import {
   FilterExpression,
   AndFilter,
@@ -72,9 +72,7 @@ export type { MetadataFieldSchema };
  * For basic filtering with string[] or string filters, use RedisVectorStore instead.
  */
 export interface FluentRedisVectorStoreConfig {
-  redisClient:
-    | ReturnType<typeof createClient>
-    | ReturnType<typeof createCluster>;
+  redisClient: RedisClientType | RedisClusterType;
   indexName: string;
   indexOptions?: CreateSchemaFlatVectorField | CreateSchemaHNSWVectorField;
   createIndexOptions?: Omit<RedisVectorStoreIndexOptions, "PREFIX">; // PREFIX must be set with keyPrefix
@@ -148,9 +146,7 @@ export type FluentRedisVectorStoreFilterType = FilterExpression;
 export class FluentRedisVectorStore extends VectorStore {
   declare FilterType: FluentRedisVectorStoreFilterType;
 
-  private redisClient:
-    | ReturnType<typeof createClient>
-    | ReturnType<typeof createCluster>;
+  private redisClient: RedisClientType | RedisClusterType;
 
   indexName: string;
 
@@ -186,7 +182,7 @@ export class FluentRedisVectorStore extends VectorStore {
     this.redisClient = _dbConfig.redisClient;
     this.indexName = _dbConfig.indexName;
     this.indexOptions = _dbConfig.indexOptions ?? {
-      ALGORITHM: VectorAlgorithms.HNSW,
+      ALGORITHM: SCHEMA_VECTOR_FIELD_ALGORITHM.HNSW,
       DISTANCE_METRIC: "COSINE",
     };
     this.keyPrefix = _dbConfig.keyPrefix ?? `doc:${this.indexName}:`;
@@ -461,12 +457,12 @@ export class FluentRedisVectorStore extends VectorStore {
     // Build the RediSearch schema
     let schema: RediSearchSchema = {
       [this.vectorKey]: {
-        type: SchemaFieldTypes.VECTOR,
+        type: SCHEMA_FIELD_TYPE.VECTOR,
         TYPE: "FLOAT32",
         DIM: dimensions,
         ...this.indexOptions,
       },
-      [this.contentKey]: SchemaFieldTypes.TEXT,
+      [this.contentKey]: SCHEMA_FIELD_TYPE.TEXT,
     };
 
     schema = buildMetadataSchema(this.customSchema, schema);
@@ -540,7 +536,7 @@ export class FluentRedisVectorStore extends VectorStore {
     query: number[],
     k: number,
     filter?: FilterExpression
-  ): [string, SearchOptions] {
+  ): [string, FtSearchOptions] {
     const vectorScoreField = "vector_score";
 
     let hybridFields = "*";
@@ -559,7 +555,7 @@ export class FluentRedisVectorStore extends VectorStore {
       }
     }
 
-    const options: SearchOptions = {
+    const options: FtSearchOptions = {
       PARAMS: {
         vector: this.getFloat32Buffer(query),
       },
